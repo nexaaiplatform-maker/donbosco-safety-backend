@@ -73,7 +73,7 @@ def init_db():
             """
             CREATE TABLE IF NOT EXISTS roster_students (
                 id SERIAL PRIMARY KEY,
-                student_code TEXT UNIQUE NOT NULL,
+                student_code TEXT UNIQUE,
                 full_name TEXT NOT NULL,
                 grade_section TEXT NOT NULL,
                 is_active BOOLEAN NOT NULL DEFAULT TRUE,
@@ -129,6 +129,7 @@ def init_db():
             """
         )
         # Ensure columns added in later revisions exist on pre-existing tables
+        conn.execute("ALTER TABLE roster_students ALTER COLUMN student_code DROP NOT NULL")
         conn.execute("ALTER TABLE roster_students ADD COLUMN IF NOT EXISTS created_at TEXT NOT NULL DEFAULT ''")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'STUDENT'")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS contact_info TEXT")
@@ -160,7 +161,47 @@ def health():
     """Health check endpoint confirming API and database connectivity."""
     try:
         with get_conn() as conn:
-            # If the school roster has active students, verify STUDENT registrations against it
+            conn.execute("SELECT 1")
+        return {"status": "ok", "database_connected": True}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Database error: {exc}")
+
+
+class RegisterRequest(BaseModel):
+    role: str = Field(..., pattern="^(STUDENT|PARENT)$")
+    full_name: str = Field(..., min_length=2, max_length=120)
+    grade_section: Optional[str] = Field(default=None, max_length=40)
+    student_code: Optional[str] = Field(default=None, max_length=50)
+    contact_info: Optional[str] = Field(default=None, max_length=120)
+    device_binding_id: Optional[str] = None
+
+
+@app.post("/api/register")
+def register_user(req: RegisterRequest):
+    """Issue a Fernet-encrypted token for a student or parent and bind it to a device."""
+    role = req.role.strip().upper()
+    full_name = req.full_name.strip()
+    grade_section = (req.grade_section or "").strip().upper() or None
+    student_code = (req.student_code or "").strip().upper() or None
+    contact_info = (req.contact_info or "").strip() or None
+    device_id = (req.device_binding_id or "").strip() or f"dev-{uuid.uuid4()}"
+    device_hash = sha256_text(device_id)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    payload = {
+        "role": role,
+        "full_name": full_name,
+        "grade_section": grade_section,
+        "student_code": student_code,
+        "contact_info": contact_info,
+        "issued_at": now_iso,
+    }
+    encrypted_token = fernet.encrypt(json.dumps(payload).encode("utf-8")).decode("utf-8")
+    token_hash = sha256_text(encrypted_token)
+
+    try:
+        with get_conn() as conn:
+            # If the school roster has active students, verify STUDENT registrations by name & grade/section
             if role == "STUDENT":
                 roster_count_row = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM roster_students WHERE is_active = TRUE"
@@ -174,20 +215,18 @@ def health():
                         WHERE is_active = TRUE
                           AND LOWER(TRIM(full_name)) = LOWER(%s)
                           AND (%s IS NULL OR UPPER(TRIM(grade_section)) = %s)
-                          AND (%s IS NULL OR UPPER(TRIM(student_code)) = %s)
                         LIMIT 1
                         """,
-                        (full_name, grade_section, grade_section, student_code, student_code),
+                        (full_name, grade_section, grade_section),
                     ).fetchone()
                     if not matched:
                         raise HTTPException(
                             status_code=403,
-                            detail="Student details do not match the active school roster. Please verify your name, grade/section, or student ID.",
+                            detail="Student details do not match the active school roster. Please verify your full name and grade/section.",
                         )
-                    # Normalize with canonical roster values
                     full_name = matched["full_name"]
                     grade_section = matched["grade_section"]
-                    student_code = matched["student_code"]
+                    student_code = matched["student_code"] or student_code
 
             conn.execute(
                 """
@@ -558,7 +597,7 @@ def director_decrypt_report_token(
 # --- Director Student Roster Management Endpoints ---
 
 class RosterStudentCreateRequest(BaseModel):
-    student_code: str = Field(..., min_length=1, max_length=50)
+    student_code: Optional[str] = Field(default=None, max_length=50)
     full_name: str = Field(..., min_length=2, max_length=120)
     grade_section: str = Field(..., min_length=1, max_length=40)
 
@@ -582,10 +621,10 @@ def list_roster_students(
                     """
                     SELECT id, student_code, full_name, grade_section, is_active, created_at
                     FROM roster_students
-                    WHERE student_code ILIKE %s OR full_name ILIKE %s OR grade_section ILIKE %s
+                    WHERE full_name ILIKE %s OR grade_section ILIKE %s
                     ORDER BY grade_section ASC, full_name ASC
                     """,
-                    (term, term, term),
+                    (term, term),
                 ).fetchall()
             else:
                 rows = conn.execute(
@@ -605,32 +644,50 @@ def add_roster_student(
     req: RosterStudentCreateRequest,
     x_director_password: Optional[str] = Header(default=None),
 ):
-    """Add or update a single student in the school roster."""
+    """Add a student to the school roster using full name and grade/section (ID optional)."""
     verify_director(x_director_password)
-    code = req.student_code.strip().upper()
     name = req.full_name.strip()
     grade = req.grade_section.strip().upper()
+    code = (req.student_code or "").strip().upper() or None
     now_iso = datetime.now(timezone.utc).isoformat()
 
     try:
         with get_conn() as conn:
-            row = conn.execute(
+            existing = conn.execute(
                 """
-                INSERT INTO roster_students (student_code, full_name, grade_section, is_active, created_at)
-                VALUES (%s, %s, %s, TRUE, %s)
-                ON CONFLICT (student_code) DO UPDATE
-                SET full_name = EXCLUDED.full_name,
-                    grade_section = EXCLUDED.grade_section,
-                    is_active = TRUE
-                RETURNING id, student_code, full_name, grade_section, is_active, created_at
+                SELECT id FROM roster_students
+                WHERE LOWER(TRIM(full_name)) = LOWER(%s)
+                  AND UPPER(TRIM(grade_section)) = %s
+                LIMIT 1
                 """,
-                (code, name, grade, now_iso),
+                (name, grade),
             ).fetchone()
+
+            if existing:
+                row = conn.execute(
+                    """
+                    UPDATE roster_students
+                    SET full_name = %s, grade_section = %s, is_active = TRUE
+                    WHERE id = %s
+                    RETURNING id, student_code, full_name, grade_section, is_active, created_at
+                    """,
+                    (name, grade, existing["id"]),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    INSERT INTO roster_students (student_code, full_name, grade_section, is_active, created_at)
+                    VALUES (%s, %s, %s, TRUE, %s)
+                    RETURNING id, student_code, full_name, grade_section, is_active, created_at
+                    """,
+                    (code, name, grade, now_iso),
+                ).fetchone()
+
             record_audit(
                 conn,
                 "DIRECTOR",
                 "UPSERT_ROSTER_STUDENT",
-                code,
+                name,
                 {"full_name": name, "grade_section": grade},
             )
             conn.commit()
@@ -644,7 +701,7 @@ def bulk_import_roster_students(
     req: RosterBulkImportRequest,
     x_director_password: Optional[str] = Header(default=None),
 ):
-    """Bulk import students from lines formatted as: STUDENT_CODE, FULL_NAME, GRADE_SECTION"""
+    """Bulk import students from lines formatted as: FULL_NAME, GRADE_SECTION"""
     verify_director(x_director_password)
     now_iso = datetime.now(timezone.utc).isoformat()
     imported = 0
@@ -657,23 +714,39 @@ def bulk_import_roster_students(
                 if not line or line.startswith("#"):
                     continue
                 parts = [p.strip() for p in line.split(",")]
-                if len(parts) < 3 or not parts[0] or not parts[1] or not parts[2]:
+                if len(parts) < 2 or not parts[0] or not parts[1]:
                     skipped += 1
                     continue
-                code = parts[0].upper()
-                name = parts[1]
-                grade = parts[2].upper()
-                conn.execute(
+                name = parts[0]
+                grade = parts[1].upper()
+
+                existing = conn.execute(
                     """
-                    INSERT INTO roster_students (student_code, full_name, grade_section, is_active, created_at)
-                    VALUES (%s, %s, %s, TRUE, %s)
-                    ON CONFLICT (student_code) DO UPDATE
-                    SET full_name = EXCLUDED.full_name,
-                        grade_section = EXCLUDED.grade_section,
-                        is_active = TRUE
+                    SELECT id FROM roster_students
+                    WHERE LOWER(TRIM(full_name)) = LOWER(%s)
+                      AND UPPER(TRIM(grade_section)) = %s
+                    LIMIT 1
                     """,
-                    (code, name, grade, now_iso),
-                )
+                    (name, grade),
+                ).fetchone()
+
+                if existing:
+                    conn.execute(
+                        """
+                        UPDATE roster_students
+                        SET full_name = %s, grade_section = %s, is_active = TRUE
+                        WHERE id = %s
+                        """,
+                        (name, grade, existing["id"]),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        INSERT INTO roster_students (student_code, full_name, grade_section, is_active, created_at)
+                        VALUES (NULL, %s, %s, TRUE, %s)
+                        """,
+                        (name, grade, now_iso),
+                    )
                 imported += 1
 
             record_audit(
@@ -699,12 +772,12 @@ def delete_roster_student(
     try:
         with get_conn() as conn:
             deleted = conn.execute(
-                "DELETE FROM roster_students WHERE id = %s RETURNING student_code",
+                "DELETE FROM roster_students WHERE id = %s RETURNING full_name",
                 (student_id,),
             ).fetchone()
             if not deleted:
                 raise HTTPException(status_code=404, detail="Roster student not found")
-            record_audit(conn, "DIRECTOR", "DELETE_ROSTER_STUDENT", deleted["student_code"], {})
+            record_audit(conn, "DIRECTOR", "DELETE_ROSTER_STUDENT", deleted["full_name"], {})
             conn.commit()
         return {"message": "Student removed from roster."}
     except HTTPException:
