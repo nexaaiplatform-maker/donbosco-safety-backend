@@ -305,9 +305,9 @@ def submit_token_report(req: TokenReportRequest):
             if not row or row["is_revoked"]:
                 raise HTTPException(status_code=401, detail="Token is not recognized or has been revoked")
 
-            if req.device_binding_id:
-                if sha256_text(req.device_binding_id.strip()) != row["device_hash"]:
-                    raise HTTPException(status_code=403, detail="Device binding mismatch for this token")
+            incoming_device = (req.device_binding_id or "").strip()
+            if not incoming_device or sha256_text(incoming_device) != row["device_hash"]:
+                raise HTTPException(status_code=403, detail="This token is locked to the phone/device it was issued on")
 
             source_type = "STUDENT_TOKEN" if row["role"] == "STUDENT" else "PARENT_TOKEN"
             grade_section = (req.linked_grade_section or row["grade_section"] or "").strip().upper() or None
