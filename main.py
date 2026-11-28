@@ -116,6 +116,10 @@ def init_db():
             )
             """
         )
+        # Ensure columns added in later revisions exist on pre-existing tables
+        conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'STUDENT'")
+        conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS contact_info TEXT")
+        conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS encrypted_token TEXT NOT NULL DEFAULT ''")
         conn.commit()
 
 
@@ -126,6 +130,16 @@ def on_startup():
         init_db()
     except Exception as exc:
         raise RuntimeError(f"Failed initializing database schema: {exc}") from exc
+
+
+@app.api_route("/", methods=["GET", "HEAD"])
+def root():
+    """Root endpoint so platform probes receive a clean 200 OK."""
+    return {
+        "service": "Don Bosco Safety & Support Backend",
+        "status": "ok",
+        "health_endpoint": "/health",
+    }
 
 
 @app.get("/health")
