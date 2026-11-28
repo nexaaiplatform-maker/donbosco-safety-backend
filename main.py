@@ -537,3 +537,89 @@ def director_decrypt_report_token(
         raise HTTPException(status_code=400, detail="Stored token could not be decrypted")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Decryption failed: {exc}")
+
+
+# --- Backward-compatible alias endpoints for legacy clients ---
+
+class LegacyStudentRegisterRequest(BaseModel):
+    student_code: str = Field(..., min_length=1, max_length=50)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    grade_section: str = Field(..., min_length=1, max_length=40)
+    device_binding_id: Optional[str] = None
+
+
+@app.post("/api/student/register")
+def legacy_student_register(req: LegacyStudentRegisterRequest):
+    """Issue a student token without requiring a pre-populated roster."""
+    return register_user(
+        RegisterRequest(
+            role="STUDENT",
+            full_name=req.full_name,
+            grade_section=req.grade_section,
+            student_code=req.student_code,
+            contact_info=None,
+            device_binding_id=req.device_binding_id,
+        )
+    )
+
+
+class LegacyStudentReportRequest(BaseModel):
+    token: str = Field(..., min_length=10)
+    device_binding_id: Optional[str] = None
+    category: str = Field(..., min_length=2, max_length=40)
+    urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
+    details: str = Field(..., min_length=5, max_length=4000)
+
+
+@app.post("/api/reports/student")
+def legacy_student_report(req: LegacyStudentReportRequest):
+    """Submit a student report via token."""
+    return submit_token_report(
+        TokenReportRequest(
+            token=req.token,
+            device_binding_id=req.device_binding_id,
+            category=req.category,
+            urgency=req.urgency,
+            details=req.details,
+            linked_grade_section=None,
+        )
+    )
+
+
+class LegacyParentReportRequest(BaseModel):
+    parent_name: Optional[str] = Field(default=None, max_length=120)
+    parent_contact: Optional[str] = Field(default=None, max_length=120)
+    linked_grade_section: Optional[str] = Field(default=None, max_length=40)
+    category: str = Field(..., min_length=2, max_length=40)
+    urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
+    details: str = Field(..., min_length=5, max_length=4000)
+
+
+@app.post("/api/reports/parent")
+def legacy_parent_report(req: LegacyParentReportRequest):
+    """Issue a parent token if needed and submit a parent report."""
+    try:
+        reg = register_user(
+            RegisterRequest(
+                role="PARENT",
+                full_name=(req.parent_name or "Parent / Guardian").strip() or "Parent / Guardian",
+                grade_section=req.linked_grade_section,
+                student_code=None,
+                contact_info=req.parent_contact,
+                device_binding_id=None,
+            )
+        )
+        return submit_token_report(
+            TokenReportRequest(
+                token=reg["token"],
+                device_binding_id=reg["device_binding_id"],
+                category=req.category,
+                urgency=req.urgency,
+                details=req.details,
+                linked_grade_section=req.linked_grade_section,
+            )
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Parent report submission failed: {exc}")
