@@ -213,8 +213,8 @@ def register_user(req: RegisterRequest):
                         SELECT student_code, full_name, grade_section
                         FROM roster_students
                         WHERE is_active = TRUE
-                          AND LOWER(TRIM(full_name)) = LOWER(%s)
-                          AND (%s IS NULL OR UPPER(TRIM(grade_section)) = %s)
+                          AND LOWER(TRIM(full_name)) = LOWER(%s::text)
+                          AND (%s::text IS NULL OR UPPER(TRIM(grade_section)) = %s::text)
                         LIMIT 1
                         """,
                         (full_name, grade_section, grade_section),
