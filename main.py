@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 DATABASE_URL = os.environ["DATABASE_URL"]
 TOKEN_SECRET_KEY = os.environ["TOKEN_SECRET_KEY"]
 DIRECTOR_PASSWORD = os.environ["DIRECTOR_PASSWORD"]
+COUNSELOR_PASSWORD = os.environ.get("COUNSELOR_PASSWORD") or DIRECTOR_PASSWORD
 
 # Initialize symmetric Fernet encryption for issuing and decrypting user tokens
 fernet = Fernet(TOKEN_SECRET_KEY.encode("utf-8") if isinstance(TOKEN_SECRET_KEY, str) else TOKEN_SECRET_KEY)
@@ -43,10 +44,29 @@ def sha256_text(value: str) -> str:
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
 
+def verify_staff_role(password: Optional[str]) -> Optional[str]:
+    """Return 'DIRECTOR' or 'COUNSELOR' if password matches; otherwise None."""
+    if not password:
+        return None
+    if secrets.compare_digest(password, DIRECTOR_PASSWORD):
+        return "DIRECTOR"
+    if secrets.compare_digest(password, COUNSELOR_PASSWORD):
+        return "COUNSELOR"
+    return None
+
+
 def verify_director(x_director_password: Optional[str]):
     """Verify the director password using constant-time comparison."""
     if not x_director_password or not secrets.compare_digest(x_director_password, DIRECTOR_PASSWORD):
         raise HTTPException(status_code=401, detail="Invalid director password")
+
+
+def verify_counselor_or_director(password: Optional[str]) -> str:
+    """Verify either counselor/coordinator or director password and return role."""
+    role = verify_staff_role(password)
+    if not role:
+        raise HTTPException(status_code=401, detail="Invalid counselor or coordinator password")
+    return role
 
 
 def record_audit(conn, actor_role: str, action: str, target_ref: Optional[str], details: dict):
@@ -108,6 +128,12 @@ def init_db():
                 urgency TEXT NOT NULL,
                 details TEXT NOT NULL,
                 linked_grade_section TEXT,
+                child_name TEXT,
+                show_child_name BOOLEAN NOT NULL DEFAULT FALSE,
+                needs_counseling BOOLEAN NOT NULL DEFAULT FALSE,
+                counselor_contact_method TEXT,
+                counselor_contact_detail TEXT,
+                assigned_to TEXT NOT NULL DEFAULT '',
                 token_hash TEXT,
                 status TEXT NOT NULL DEFAULT 'NEW',
                 counselor_note TEXT NOT NULL DEFAULT '',
@@ -134,6 +160,12 @@ def init_db():
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'STUDENT'")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS contact_info TEXT")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS encrypted_token TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS child_name TEXT")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS show_child_name BOOLEAN NOT NULL DEFAULT FALSE")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS needs_counseling BOOLEAN NOT NULL DEFAULT FALSE")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS counselor_contact_method TEXT")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS counselor_contact_detail TEXT")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS assigned_to TEXT NOT NULL DEFAULT ''")
         conn.commit()
 
 
@@ -201,7 +233,6 @@ def register_user(req: RegisterRequest):
 
     try:
         with get_conn() as conn:
-            # If the school roster has active students, verify STUDENT registrations by name & grade/section
             if role == "STUDENT":
                 roster_count_row = conn.execute(
                     "SELECT COUNT(*) AS cnt FROM roster_students WHERE is_active = TRUE"
@@ -277,6 +308,11 @@ class TokenReportRequest(BaseModel):
     urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
     details: str = Field(..., min_length=5, max_length=4000)
     linked_grade_section: Optional[str] = Field(default=None, max_length=40)
+    child_name: Optional[str] = Field(default=None, max_length=120)
+    show_child_name: bool = Field(default=False)
+    needs_counseling: bool = Field(default=False)
+    counselor_contact_method: Optional[str] = Field(default=None, max_length=80)
+    counselor_contact_detail: Optional[str] = Field(default=None, max_length=200)
 
 
 @app.post("/api/reports/submit")
@@ -311,6 +347,11 @@ def submit_token_report(req: TokenReportRequest):
 
             source_type = "STUDENT_TOKEN" if row["role"] == "STUDENT" else "PARENT_TOKEN"
             grade_section = (req.linked_grade_section or row["grade_section"] or "").strip().upper() or None
+            child_name = (req.child_name or "").strip() or None
+            show_child = bool(req.show_child_name) if child_name else False
+            needs_help = bool(req.needs_counseling) or req.category.strip().upper() == "HELP"
+            contact_method = (req.counselor_contact_method or "").strip() or None
+            contact_detail = (req.counselor_contact_detail or "").strip() or None
             now_iso = datetime.now(timezone.utc).isoformat()
             case_code = f"DBHS-{uuid.uuid4().hex[:6].upper()}"
 
@@ -318,10 +359,12 @@ def submit_token_report(req: TokenReportRequest):
                 """
                 INSERT INTO reports (
                     case_code, source_type, category, urgency, details,
-                    linked_grade_section, token_hash, status, counselor_note, created_at, updated_at
+                    linked_grade_section, child_name, show_child_name,
+                    needs_counseling, counselor_contact_method, counselor_contact_detail,
+                    assigned_to, token_hash, status, counselor_note, created_at, updated_at
                 )
-                VALUES (%s, %s, %s, %s, %s, %s, %s, 'NEW', '', %s, %s)
-                RETURNING id, case_code, source_type, category, urgency, details, linked_grade_section, status, counselor_note, created_at, updated_at
+                VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, '', %s, 'NEW', '', %s, %s)
+                RETURNING *
                 """,
                 (
                     case_code,
@@ -330,6 +373,11 @@ def submit_token_report(req: TokenReportRequest):
                     req.urgency.strip().upper(),
                     req.details.strip(),
                     grade_section,
+                    child_name,
+                    show_child,
+                    needs_help,
+                    contact_method,
+                    contact_detail,
                     token_hash,
                     now_iso,
                     now_iso,
@@ -341,12 +389,17 @@ def submit_token_report(req: TokenReportRequest):
                 row["role"],
                 "SUBMIT_REPORT",
                 case_code,
-                {"category": created["category"], "urgency": created["urgency"]},
+                {
+                    "category": created["category"],
+                    "urgency": created["urgency"],
+                    "needs_counseling": needs_help,
+                },
             )
             conn.commit()
 
         report_dict = dict(created)
         report_dict["has_student_token"] = row["role"] == "STUDENT"
+        report_dict["display_child_name"] = child_name if show_child else None
         return {"message": "Report submitted securely.", "report": report_dict}
     except HTTPException:
         raise
@@ -365,6 +418,53 @@ def director_login(req: DirectorLoginRequest):
     return {"authenticated": True, "role": "DIRECTOR"}
 
 
+@app.post("/api/counselor/login")
+def counselor_login(req: DirectorLoginRequest):
+    """Authenticate a counselor/coordinator (or director) password."""
+    role = verify_counselor_or_director(req.password)
+    return {"authenticated": True, "role": role}
+
+
+def _build_dashboard_payload(conn, status: Optional[str], category: Optional[str], viewer_role: str):
+    """Build report summary, filtered report items, and recent audit logs."""
+    all_reports = conn.execute("SELECT * FROM reports ORDER BY id DESC").fetchall()
+
+    filtered = []
+    for r in all_reports:
+        if status and r["status"] != status:
+            continue
+        if category and r["category"] != category:
+            continue
+        item = dict(r)
+        item["has_student_token"] = bool(r["token_hash"]) and r["source_type"] == "STUDENT_TOKEN"
+        # Respect parent visibility preference unless director explicitly decrypts token
+        if viewer_role != "DIRECTOR" and not r.get("show_child_name"):
+            item["child_name"] = None
+        filtered.append(item)
+
+    summary = {
+        "total_reports": len(all_reports),
+        "new_count": sum(1 for r in all_reports if r["status"] == "NEW"),
+        "in_review_count": sum(1 for r in all_reports if r["status"] == "IN_REVIEW"),
+        "counselor_assigned_count": sum(1 for r in all_reports if r["status"] == "COUNSELOR_ASSIGNED"),
+        "resolved_count": sum(1 for r in all_reports if r["status"] == "RESOLVED"),
+        "student_reports_count": sum(1 for r in all_reports if r["source_type"] == "STUDENT_TOKEN"),
+        "parent_reports_count": sum(1 for r in all_reports if r["source_type"] == "PARENT_TOKEN"),
+        "counseling_needed_count": sum(1 for r in all_reports if r.get("needs_counseling")),
+    }
+
+    audit_logs = conn.execute(
+        "SELECT id, actor_role, action, target_ref, created_at FROM audit_logs ORDER BY id DESC LIMIT 50"
+    ).fetchall()
+
+    return {
+        "role": viewer_role,
+        "summary": summary,
+        "reports": filtered,
+        "audit_logs": [dict(a) for a in audit_logs],
+    }
+
+
 @app.get("/api/director/dashboard")
 def director_dashboard(
     status: Optional[str] = Query(default=None),
@@ -373,49 +473,38 @@ def director_dashboard(
 ):
     """Return report statistics, filtered reports, and recent audit logs for the director."""
     verify_director(x_director_password)
-
     try:
         with get_conn() as conn:
-            all_reports = conn.execute("SELECT * FROM reports ORDER BY id DESC").fetchall()
-
-            filtered = []
-            for r in all_reports:
-                if status and r["status"] != status:
-                    continue
-                if category and r["category"] != category:
-                    continue
-                item = dict(r)
-                item["has_student_token"] = bool(r["token_hash"]) and r["source_type"] == "STUDENT_TOKEN"
-                filtered.append(item)
-
-            summary = {
-                "total_reports": len(all_reports),
-                "new_count": sum(1 for r in all_reports if r["status"] == "NEW"),
-                "in_review_count": sum(1 for r in all_reports if r["status"] == "IN_REVIEW"),
-                "counselor_assigned_count": sum(1 for r in all_reports if r["status"] == "COUNSELOR_ASSIGNED"),
-                "resolved_count": sum(1 for r in all_reports if r["status"] == "RESOLVED"),
-                "student_reports_count": sum(1 for r in all_reports if r["source_type"] == "STUDENT_TOKEN"),
-                "parent_reports_count": sum(1 for r in all_reports if r["source_type"] == "PARENT_TOKEN"),
-            }
-
-            audit_logs = conn.execute(
-                "SELECT id, actor_role, action, target_ref, created_at FROM audit_logs ORDER BY id DESC LIMIT 50"
-            ).fetchall()
-
-        return {
-            "summary": summary,
-            "reports": filtered,
-            "audit_logs": [dict(a) for a in audit_logs],
-        }
+            return _build_dashboard_payload(conn, status, category, "DIRECTOR")
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed loading dashboard: {exc}")
 
 
+@app.get("/api/counselor/dashboard")
+def counselor_dashboard(
+    status: Optional[str] = Query(default=None),
+    category: Optional[str] = Query(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Return report statistics, cases, and audit logs for counselors and coordinators."""
+    pwd = x_counselor_password or x_director_password
+    role = verify_counselor_or_director(pwd)
+    try:
+        with get_conn() as conn:
+            return _build_dashboard_payload(conn, status, category, role)
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed loading counselor dashboard: {exc}")
+
+
 class UpdateReportRequest(BaseModel):
     status: str = Field(..., pattern="^(NEW|IN_REVIEW|COUNSELOR_ASSIGNED|RESOLVED)$")
     counselor_note: str = Field(default="", max_length=2000)
+    assigned_to: Optional[str] = Field(default=None, max_length=120)
 
 
 @app.patch("/api/director/reports/{report_id}")
@@ -424,31 +513,33 @@ def update_report(
     req: UpdateReportRequest,
     x_director_password: Optional[str] = Header(default=None),
 ):
-    """Update a report's status and counselor/director notes."""
+    """Update a report's status, assignment, and counselor/director notes."""
     verify_director(x_director_password)
     now_iso = datetime.now(timezone.utc).isoformat()
 
     try:
         with get_conn() as conn:
+            current = conn.execute("SELECT assigned_to FROM reports WHERE id = %s", (report_id,)).fetchone()
+            if not current:
+                raise HTTPException(status_code=404, detail="Report not found")
+            next_assigned = req.assigned_to.strip() if req.assigned_to is not None else (current["assigned_to"] or "")
+
             updated = conn.execute(
                 """
                 UPDATE reports
-                SET status = %s, counselor_note = %s, updated_at = %s
+                SET status = %s, counselor_note = %s, assigned_to = %s, updated_at = %s
                 WHERE id = %s
-                RETURNING id, case_code, status, counselor_note, updated_at
+                RETURNING id, case_code, status, counselor_note, assigned_to, updated_at
                 """,
-                (req.status, req.counselor_note, now_iso, report_id),
+                (req.status, req.counselor_note, next_assigned, now_iso, report_id),
             ).fetchone()
-
-            if not updated:
-                raise HTTPException(status_code=404, detail="Report not found")
 
             record_audit(
                 conn,
                 "DIRECTOR",
                 "UPDATE_REPORT",
                 updated["case_code"],
-                {"status": req.status},
+                {"status": req.status, "assigned_to": next_assigned},
             )
             conn.commit()
 
@@ -457,6 +548,51 @@ def update_report(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed updating report: {exc}")
+
+
+@app.patch("/api/counselor/reports/{report_id}")
+def counselor_update_report(
+    report_id: int,
+    req: UpdateReportRequest,
+    x_counselor_password: Optional[str] = Header(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Allow counselors and coordinators to update case status, assignment, and counseling notes."""
+    pwd = x_counselor_password or x_director_password
+    role = verify_counselor_or_director(pwd)
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    try:
+        with get_conn() as conn:
+            current = conn.execute("SELECT assigned_to FROM reports WHERE id = %s", (report_id,)).fetchone()
+            if not current:
+                raise HTTPException(status_code=404, detail="Report not found")
+            next_assigned = req.assigned_to.strip() if req.assigned_to is not None else (current["assigned_to"] or "")
+
+            updated = conn.execute(
+                """
+                UPDATE reports
+                SET status = %s, counselor_note = %s, assigned_to = %s, updated_at = %s
+                WHERE id = %s
+                RETURNING id, case_code, status, counselor_note, assigned_to, updated_at
+                """,
+                (req.status, req.counselor_note, next_assigned, now_iso, report_id),
+            ).fetchone()
+
+            record_audit(
+                conn,
+                role,
+                "COUNSELOR_UPDATE_REPORT",
+                updated["case_code"],
+                {"status": req.status, "assigned_to": next_assigned},
+            )
+            conn.commit()
+
+        return {"message": "Counseling case updated.", "report": dict(updated)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed updating case: {exc}")
 
 
 class DirectorLookupTokenRequest(BaseModel):
@@ -784,89 +920,3 @@ def delete_roster_student(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed deleting roster student: {exc}")
-
-
-# --- Backward-compatible alias endpoints for legacy clients ---
-
-class LegacyStudentRegisterRequest(BaseModel):
-    student_code: str = Field(..., min_length=1, max_length=50)
-    full_name: str = Field(..., min_length=2, max_length=120)
-    grade_section: str = Field(..., min_length=1, max_length=40)
-    device_binding_id: Optional[str] = None
-
-
-@app.post("/api/student/register")
-def legacy_student_register(req: LegacyStudentRegisterRequest):
-    """Issue a student token without requiring a pre-populated roster."""
-    return register_user(
-        RegisterRequest(
-            role="STUDENT",
-            full_name=req.full_name,
-            grade_section=req.grade_section,
-            student_code=req.student_code,
-            contact_info=None,
-            device_binding_id=req.device_binding_id,
-        )
-    )
-
-
-class LegacyStudentReportRequest(BaseModel):
-    token: str = Field(..., min_length=10)
-    device_binding_id: Optional[str] = None
-    category: str = Field(..., min_length=2, max_length=40)
-    urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
-    details: str = Field(..., min_length=5, max_length=4000)
-
-
-@app.post("/api/reports/student")
-def legacy_student_report(req: LegacyStudentReportRequest):
-    """Submit a student report via token."""
-    return submit_token_report(
-        TokenReportRequest(
-            token=req.token,
-            device_binding_id=req.device_binding_id,
-            category=req.category,
-            urgency=req.urgency,
-            details=req.details,
-            linked_grade_section=None,
-        )
-    )
-
-
-class LegacyParentReportRequest(BaseModel):
-    parent_name: Optional[str] = Field(default=None, max_length=120)
-    parent_contact: Optional[str] = Field(default=None, max_length=120)
-    linked_grade_section: Optional[str] = Field(default=None, max_length=40)
-    category: str = Field(..., min_length=2, max_length=40)
-    urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
-    details: str = Field(..., min_length=5, max_length=4000)
-
-
-@app.post("/api/reports/parent")
-def legacy_parent_report(req: LegacyParentReportRequest):
-    """Issue a parent token if needed and submit a parent report."""
-    try:
-        reg = register_user(
-            RegisterRequest(
-                role="PARENT",
-                full_name=(req.parent_name or "Parent / Guardian").strip() or "Parent / Guardian",
-                grade_section=req.linked_grade_section,
-                student_code=None,
-                contact_info=req.parent_contact,
-                device_binding_id=None,
-            )
-        )
-        return submit_token_report(
-            TokenReportRequest(
-                token=reg["token"],
-                device_binding_id=reg["device_binding_id"],
-                category=req.category,
-                urgency=req.urgency,
-                details=req.details,
-                linked_grade_section=req.linked_grade_section,
-            )
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Parent report submission failed: {exc}")
