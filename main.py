@@ -71,6 +71,18 @@ def init_db():
     with get_conn() as conn:
         conn.execute(
             """
+            CREATE TABLE IF NOT EXISTS roster_students (
+                id SERIAL PRIMARY KEY,
+                student_code TEXT UNIQUE NOT NULL,
+                full_name TEXT NOT NULL,
+                grade_section TEXT NOT NULL,
+                is_active BOOLEAN NOT NULL DEFAULT TRUE,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
             CREATE TABLE IF NOT EXISTS registered_tokens (
                 id SERIAL PRIMARY KEY,
                 role TEXT NOT NULL,
@@ -117,6 +129,7 @@ def init_db():
             """
         )
         # Ensure columns added in later revisions exist on pre-existing tables
+        conn.execute("ALTER TABLE roster_students ADD COLUMN IF NOT EXISTS created_at TEXT NOT NULL DEFAULT ''")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'STUDENT'")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS contact_info TEXT")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS encrypted_token TEXT NOT NULL DEFAULT ''")
@@ -147,46 +160,35 @@ def health():
     """Health check endpoint confirming API and database connectivity."""
     try:
         with get_conn() as conn:
-            conn.execute("SELECT 1")
-        return {"status": "ok", "database_connected": True}
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Database error: {exc}")
+            # If the school roster has active students, verify STUDENT registrations against it
+            if role == "STUDENT":
+                roster_count_row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM roster_students WHERE is_active = TRUE"
+                ).fetchone()
+                has_roster = (roster_count_row["cnt"] if roster_count_row else 0) > 0
+                if has_roster:
+                    matched = conn.execute(
+                        """
+                        SELECT student_code, full_name, grade_section
+                        FROM roster_students
+                        WHERE is_active = TRUE
+                          AND LOWER(TRIM(full_name)) = LOWER(%s)
+                          AND (%s IS NULL OR UPPER(TRIM(grade_section)) = %s)
+                          AND (%s IS NULL OR UPPER(TRIM(student_code)) = %s)
+                        LIMIT 1
+                        """,
+                        (full_name, grade_section, grade_section, student_code, student_code),
+                    ).fetchone()
+                    if not matched:
+                        raise HTTPException(
+                            status_code=403,
+                            detail="Student details do not match the active school roster. Please verify your name, grade/section, or student ID.",
+                        )
+                    # Normalize with canonical roster values
+                    full_name = matched["full_name"]
+                    grade_section = matched["grade_section"]
+                    student_code = matched["student_code"]
 
-
-class RegisterRequest(BaseModel):
-    role: str = Field(..., pattern="^(STUDENT|PARENT)$")
-    full_name: str = Field(..., min_length=2, max_length=120)
-    grade_section: Optional[str] = Field(default=None, max_length=40)
-    student_code: Optional[str] = Field(default=None, max_length=50)
-    contact_info: Optional[str] = Field(default=None, max_length=120)
-    device_binding_id: Optional[str] = None
-
-
-@app.post("/api/register")
-def register_user(req: RegisterRequest):
-    """Issue an encrypted Fernet token for any student or parent without requiring a roster."""
-    try:
-        role = req.role.strip().upper()
-        full_name = req.full_name.strip()
-        grade_section = (req.grade_section or "").strip().upper() or None
-        student_code = (req.student_code or "").strip().upper() or None
-        contact_info = (req.contact_info or "").strip() or None
-        device_id = (req.device_binding_id or "").strip() or f"dev-{uuid.uuid4()}"
-        device_hash = sha256_text(device_id)
-        now_iso = datetime.now(timezone.utc).isoformat()
-
-        payload = {
-            "role": role,
-            "full_name": full_name,
-            "grade_section": grade_section,
-            "student_code": student_code,
-            "contact_info": contact_info,
-            "issued_at": now_iso,
-        }
-        encrypted_token = fernet.encrypt(json.dumps(payload).encode("utf-8")).decode("utf-8")
-        token_hash = sha256_text(encrypted_token)
-
-        with get_conn() as conn:
             conn.execute(
                 """
                 INSERT INTO registered_tokens (
@@ -551,6 +553,164 @@ def director_decrypt_report_token(
         raise HTTPException(status_code=400, detail="Stored token could not be decrypted")
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Decryption failed: {exc}")
+
+
+# --- Director Student Roster Management Endpoints ---
+
+class RosterStudentCreateRequest(BaseModel):
+    student_code: str = Field(..., min_length=1, max_length=50)
+    full_name: str = Field(..., min_length=2, max_length=120)
+    grade_section: str = Field(..., min_length=1, max_length=40)
+
+
+class RosterBulkImportRequest(BaseModel):
+    lines: str = Field(..., min_length=3, max_length=50000)
+
+
+@app.get("/api/director/roster")
+def list_roster_students(
+    search: Optional[str] = Query(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """List students in the school roster for the director."""
+    verify_director(x_director_password)
+    try:
+        with get_conn() as conn:
+            if search and search.strip():
+                term = f"%{search.strip()}%"
+                rows = conn.execute(
+                    """
+                    SELECT id, student_code, full_name, grade_section, is_active, created_at
+                    FROM roster_students
+                    WHERE student_code ILIKE %s OR full_name ILIKE %s OR grade_section ILIKE %s
+                    ORDER BY grade_section ASC, full_name ASC
+                    """,
+                    (term, term, term),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT id, student_code, full_name, grade_section, is_active, created_at
+                    FROM roster_students
+                    ORDER BY grade_section ASC, full_name ASC
+                    """
+                ).fetchall()
+        return {"students": [dict(r) for r in rows], "count": len(rows)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed loading roster: {exc}")
+
+
+@app.post("/api/director/roster")
+def add_roster_student(
+    req: RosterStudentCreateRequest,
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Add or update a single student in the school roster."""
+    verify_director(x_director_password)
+    code = req.student_code.strip().upper()
+    name = req.full_name.strip()
+    grade = req.grade_section.strip().upper()
+    now_iso = datetime.now(timezone.utc).isoformat()
+
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                INSERT INTO roster_students (student_code, full_name, grade_section, is_active, created_at)
+                VALUES (%s, %s, %s, TRUE, %s)
+                ON CONFLICT (student_code) DO UPDATE
+                SET full_name = EXCLUDED.full_name,
+                    grade_section = EXCLUDED.grade_section,
+                    is_active = TRUE
+                RETURNING id, student_code, full_name, grade_section, is_active, created_at
+                """,
+                (code, name, grade, now_iso),
+            ).fetchone()
+            record_audit(
+                conn,
+                "DIRECTOR",
+                "UPSERT_ROSTER_STUDENT",
+                code,
+                {"full_name": name, "grade_section": grade},
+            )
+            conn.commit()
+        return {"message": "Student saved to school roster.", "student": dict(row)}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed saving student to roster: {exc}")
+
+
+@app.post("/api/director/roster/bulk")
+def bulk_import_roster_students(
+    req: RosterBulkImportRequest,
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Bulk import students from lines formatted as: STUDENT_CODE, FULL_NAME, GRADE_SECTION"""
+    verify_director(x_director_password)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    imported = 0
+    skipped = 0
+
+    try:
+        with get_conn() as conn:
+            for raw_line in req.lines.splitlines():
+                line = raw_line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                parts = [p.strip() for p in line.split(",")]
+                if len(parts) < 3 or not parts[0] or not parts[1] or not parts[2]:
+                    skipped += 1
+                    continue
+                code = parts[0].upper()
+                name = parts[1]
+                grade = parts[2].upper()
+                conn.execute(
+                    """
+                    INSERT INTO roster_students (student_code, full_name, grade_section, is_active, created_at)
+                    VALUES (%s, %s, %s, TRUE, %s)
+                    ON CONFLICT (student_code) DO UPDATE
+                    SET full_name = EXCLUDED.full_name,
+                        grade_section = EXCLUDED.grade_section,
+                        is_active = TRUE
+                    """,
+                    (code, name, grade, now_iso),
+                )
+                imported += 1
+
+            record_audit(
+                conn,
+                "DIRECTOR",
+                "BULK_IMPORT_ROSTER",
+                f"{imported}_STUDENTS",
+                {"imported": imported, "skipped": skipped},
+            )
+            conn.commit()
+        return {"message": f"Imported {imported} student(s) into roster.", "imported": imported, "skipped": skipped}
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Bulk import failed: {exc}")
+
+
+@app.delete("/api/director/roster/{student_id}")
+def delete_roster_student(
+    student_id: int,
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Remove a student from the school roster."""
+    verify_director(x_director_password)
+    try:
+        with get_conn() as conn:
+            deleted = conn.execute(
+                "DELETE FROM roster_students WHERE id = %s RETURNING student_code",
+                (student_id,),
+            ).fetchone()
+            if not deleted:
+                raise HTTPException(status_code=404, detail="Roster student not found")
+            record_audit(conn, "DIRECTOR", "DELETE_ROSTER_STUDENT", deleted["student_code"], {})
+            conn.commit()
+        return {"message": "Student removed from roster."}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed deleting roster student: {exc}")
 
 
 # --- Backward-compatible alias endpoints for legacy clients ---
