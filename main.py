@@ -10,6 +10,7 @@ from typing import Optional
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import FastAPI, Header, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
@@ -48,6 +49,55 @@ def get_conn():
 def sha256_text(value: str) -> str:
     """Return a SHA-256 hex digest for indexing and device/token verification."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def escape_like_pattern(value: str) -> str:
+    """Escape SQL LIKE/ILIKE wildcards for safe parameterized search."""
+    return value.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def normalize_name(value: Optional[str]) -> str:
+    """Normalize names for case-insensitive and whitespace-collapsed correlation."""
+    return " ".join((value or "").lower().strip().split())
+
+
+def resolve_staff_role(
+    x_director_password: Optional[str],
+    x_counselor_password: Optional[str],
+    allow_director_only_header: bool = False,
+) -> str:
+    """Resolve staff role with role-aware header checks."""
+    if x_director_password:
+        role = verify_staff_role(x_director_password)
+        if role == "DIRECTOR":
+            return "DIRECTOR"
+        raise HTTPException(status_code=401, detail="Invalid director password")
+    if x_counselor_password:
+        role = verify_staff_role(x_counselor_password)
+        if role in ("COUNSELOR", "DIRECTOR"):
+            return role
+        raise HTTPException(status_code=401, detail="Invalid counselor or coordinator password")
+    if allow_director_only_header:
+        raise HTTPException(status_code=401, detail="Invalid director password")
+    raise HTTPException(status_code=401, detail="Invalid staff password")
+
+
+def _parse_date_range(days: Optional[int], date_from: Optional[str], date_to: Optional[str]):
+    """Compute optional ISO lower/upper bounds for date-filtered reviewer endpoints."""
+    from datetime import timedelta
+
+    start_iso = None
+    end_iso = None
+    now = datetime.now(timezone.utc)
+    if days is not None and days > 0:
+        start_iso = (now - timedelta(days=days)).isoformat()
+    if date_from and date_from.strip():
+        raw_from = date_from.strip()
+        start_iso = f"{raw_from}T00:00:00+00:00" if len(raw_from) == 10 else raw_from
+    if date_to and date_to.strip():
+        raw_to = date_to.strip()
+        end_iso = f"{raw_to}T23:59:59.999999+00:00" if len(raw_to) == 10 else raw_to
+    return start_iso, end_iso
 
 
 def find_watched_names(*values: Optional[str]) -> list[str]:
@@ -970,18 +1020,40 @@ def delete_roster_student(
 
 @app.get("/api/logs/overview")
 def logs_overview(
+    days: Optional[int] = Query(default=None, ge=1, le=3650),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     x_director_password: Optional[str] = Header(default=None),
     x_counselor_password: Optional[str] = Header(default=None),
 ):
     """Return reviewer-facing audit logs, token summary, and recent report metadata."""
-    role = verify_staff_role(x_director_password) or verify_staff_role(x_counselor_password)
-    if not role:
-        raise HTTPException(status_code=401, detail="Invalid staff password")
+    role = resolve_staff_role(x_director_password, x_counselor_password)
+    start_iso, end_iso = _parse_date_range(days, date_from, date_to)
     try:
         with get_conn() as conn:
+            audit_where = []
+            audit_params = []
+            if start_iso:
+                audit_where.append("created_at >= %s")
+                audit_params.append(start_iso)
+            if end_iso:
+                audit_where.append("created_at <= %s")
+                audit_params.append(end_iso)
+            audit_clause = (" WHERE " + " AND ".join(audit_where)) if audit_where else ""
+
+            audit_total = conn.execute(f"SELECT COUNT(*) AS cnt FROM audit_logs{audit_clause}", audit_params).fetchone()["cnt"]
             audit_rows = conn.execute(
-                "SELECT id, actor_role, action, target_ref, details_json, created_at FROM audit_logs ORDER BY id DESC LIMIT 100"
+                f"""
+                SELECT id, actor_role, action, target_ref, details_json, created_at
+                FROM audit_logs{audit_clause}
+                ORDER BY id DESC
+                LIMIT %s OFFSET %s
+                """,
+                [*audit_params, limit, offset],
             ).fetchall()
+
             token_counts = conn.execute(
                 """
                 SELECT
@@ -992,14 +1064,26 @@ def logs_overview(
                 FROM registered_tokens
                 """
             ).fetchone()
+
+            rep_where = []
+            rep_params = []
+            if start_iso:
+                rep_where.append("created_at >= %s")
+                rep_params.append(start_iso)
+            if end_iso:
+                rep_where.append("created_at <= %s")
+                rep_params.append(end_iso)
+            rep_clause = (" WHERE " + " AND ".join(rep_where)) if rep_where else ""
+
             recent_reports = conn.execute(
-                """
+                f"""
                 SELECT id, case_code, source_type, category, urgency, linked_grade_section,
                        needs_counseling, status, created_at, updated_at
-                FROM reports
+                FROM reports{rep_clause}
                 ORDER BY id DESC
-                LIMIT 50
-                """
+                LIMIT %s OFFSET %s
+                """,
+                [*rep_params, min(limit, 200), offset],
             ).fetchall()
 
         logs_out = []
@@ -1013,6 +1097,9 @@ def logs_overview(
 
         return {
             "role": role,
+            "total_count": audit_total,
+            "limit": limit,
+            "offset": offset,
             "token_summary": dict(token_counts) if token_counts else {},
             "audit_logs": logs_out,
             "recent_reports": [dict(r) for r in recent_reports],
@@ -1027,16 +1114,53 @@ def logs_overview(
 def logs_people(
     search: Optional[str] = Query(default=None),
     role: Optional[str] = Query(default=None),
+    revoked: Optional[bool] = Query(default=None),
+    days: Optional[int] = Query(default=None, ge=1, le=3650),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     x_director_password: Optional[str] = Header(default=None),
     x_counselor_password: Optional[str] = Header(default=None),
 ):
     """List registered students/parents, their token metadata, and linked report counts."""
-    staff_role = verify_staff_role(x_director_password) or verify_staff_role(x_counselor_password)
-    if not staff_role:
-        raise HTTPException(status_code=401, detail="Invalid staff password")
+    staff_role = resolve_staff_role(x_director_password, x_counselor_password)
+    start_iso, end_iso = _parse_date_range(days, date_from, date_to)
     try:
         with get_conn() as conn:
-            sql = """
+            where_sql = ["1=1"]
+            params = []
+            if role and role.strip().upper() in ("STUDENT", "PARENT"):
+                where_sql.append("UPPER(t.role) = %s")
+                params.append(role.strip().upper())
+            if revoked is not None:
+                where_sql.append("t.is_revoked = %s")
+                params.append(bool(revoked))
+            if start_iso:
+                where_sql.append("t.created_at >= %s")
+                params.append(start_iso)
+            if end_iso:
+                where_sql.append("t.created_at <= %s")
+                params.append(end_iso)
+            if search and search.strip():
+                term = f"%{escape_like_pattern(search.strip())}%"
+                where_sql.append(
+                    "("
+                    "t.full_name ILIKE %s ESCAPE '\\' OR "
+                    "COALESCE(t.grade_section, '') ILIKE %s ESCAPE '\\' OR "
+                    "COALESCE(t.contact_info, '') ILIKE %s ESCAPE '\\' OR "
+                    "t.token_hash ILIKE %s ESCAPE '\\'"
+                    ")"
+                )
+                params.extend([term, term, term, term])
+
+            where_clause = " AND ".join(where_sql)
+            total_count = conn.execute(
+                f"SELECT COUNT(*) AS cnt FROM registered_tokens t WHERE {where_clause}",
+                params,
+            ).fetchone()["cnt"]
+
+            sql = f"""
                 SELECT
                     t.id,
                     t.role,
@@ -1051,33 +1175,34 @@ def logs_people(
                     COUNT(r.id) AS report_count
                 FROM registered_tokens t
                 LEFT JOIN reports r ON r.token_hash = t.token_hash
-                WHERE 1=1
-            """
-            params = []
-            if role and role.strip().upper() in ("STUDENT", "PARENT"):
-                sql += " AND UPPER(t.role) = %s"
-                params.append(role.strip().upper())
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                sql += " AND (t.full_name ILIKE %s OR COALESCE(t.grade_section, '') ILIKE %s OR COALESCE(t.contact_info, '') ILIKE %s OR t.token_hash ILIKE %s)"
-                params.extend([term, term, term, term])
-            sql += """
-                GROUP BY t.id
+                WHERE {where_clause}
+                GROUP BY
+                    t.id, t.role, t.full_name, t.grade_section, t.student_code,
+                    t.contact_info, t.token_hash, t.encrypted_token, t.is_revoked, t.created_at
                 ORDER BY t.id DESC
-                LIMIT 200
+                LIMIT %s OFFSET %s
             """
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(sql, [*params, limit, offset]).fetchall()
 
             people = []
             for row in rows:
                 item = dict(row)
-                token_preview = (item.get("encrypted_token") or "")
-                item["token_preview"] = f"{token_preview[:18]}...{token_preview[-10:]}" if len(token_preview) > 32 else token_preview
+                token_preview = item.get("encrypted_token") or ""
+                item["token_preview"] = (
+                    f"{token_preview[:18]}...{token_preview[-10:]}" if len(token_preview) > 32 else token_preview
+                )
                 if staff_role != "DIRECTOR":
                     item["encrypted_token"] = None
                 people.append(item)
 
-        return {"role": staff_role, "people": people, "count": len(people)}
+        return {
+            "role": staff_role,
+            "people": people,
+            "count": len(people),
+            "total_count": total_count,
+            "limit": limit,
+            "offset": offset,
+        }
     except HTTPException:
         raise
     except Exception as exc:
@@ -1087,6 +1212,12 @@ def logs_people(
 class LogsTokenRevokeRequest(BaseModel):
     revoked: bool = True
     reason: str = Field(default="Reviewer token management", min_length=2, max_length=300)
+
+
+class LogsBulkRevokeRequest(BaseModel):
+    token_ids: list[int] = Field(..., min_length=1, max_length=200)
+    revoked: bool = True
+    reason: str = Field(default="Bulk reviewer token management", min_length=2, max_length=300)
 
 
 @app.patch("/api/logs/people/{token_id}/revoke")
@@ -1125,19 +1256,102 @@ def logs_toggle_token_revoke(
         raise HTTPException(status_code=500, detail=f"Failed updating token status: {exc}")
 
 
+@app.post("/api/logs/people/bulk-revoke")
+def logs_bulk_toggle_token_revoke(
+    req: LogsBulkRevokeRequest,
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Bulk revoke or restore multiple registered tokens with audit logging (director only)."""
+    verify_director(x_director_password)
+    ids = sorted({int(i) for i in req.token_ids if int(i) > 0})
+    if not ids:
+        raise HTTPException(status_code=400, detail="No valid token IDs provided")
+    try:
+        with get_conn() as conn:
+            updated = conn.execute(
+                """
+                UPDATE registered_tokens
+                SET is_revoked = %s
+                WHERE id = ANY(%s)
+                RETURNING id, role, full_name, token_hash, is_revoked
+                """,
+                (bool(req.revoked), ids),
+            ).fetchall()
+            record_audit(
+                conn,
+                "DIRECTOR",
+                "BULK_REVOKE_TOKENS" if req.revoked else "BULK_RESTORE_TOKENS",
+                f"{len(updated)}_TOKENS",
+                {"token_ids": ids, "reason": req.reason},
+            )
+            conn.commit()
+        return {
+            "message": f"Updated {len(updated)} token(s).",
+            "updated_count": len(updated),
+            "people": [dict(r) for r in updated],
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Bulk token update failed: {exc}")
+
+
 @app.get("/api/logs/reports")
 def logs_reports(
     search: Optional[str] = Query(default=None),
+    status: Optional[str] = Query(default=None),
+    urgency: Optional[str] = Query(default=None),
+    days: Optional[int] = Query(default=None, ge=1, le=3650),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    limit: int = Query(default=100, ge=1, le=500),
+    offset: int = Query(default=0, ge=0),
     x_director_password: Optional[str] = Header(default=None),
     x_counselor_password: Optional[str] = Header(default=None),
 ):
     """Return reports with linked token/person summary for reviewer inspection."""
-    staff_role = verify_staff_role(x_director_password) or verify_staff_role(x_counselor_password)
-    if not staff_role:
-        raise HTTPException(status_code=401, detail="Invalid staff password")
+    staff_role = resolve_staff_role(x_director_password, x_counselor_password)
+    start_iso, end_iso = _parse_date_range(days, date_from, date_to)
     try:
         with get_conn() as conn:
-            sql = """
+            where_sql = ["1=1"]
+            params = []
+            if status and status.strip():
+                where_sql.append("r.status = %s")
+                params.append(status.strip().upper())
+            if urgency and urgency.strip():
+                where_sql.append("r.urgency = %s")
+                params.append(urgency.strip().upper())
+            if start_iso:
+                where_sql.append("r.created_at >= %s")
+                params.append(start_iso)
+            if end_iso:
+                where_sql.append("r.created_at <= %s")
+                params.append(end_iso)
+            if search and search.strip():
+                term = f"%{escape_like_pattern(search.strip())}%"
+                where_sql.append(
+                    "("
+                    "r.case_code ILIKE %s ESCAPE '\\' OR "
+                    "r.category ILIKE %s ESCAPE '\\' OR "
+                    "r.details ILIKE %s ESCAPE '\\' OR "
+                    "COALESCE(t.full_name, '') ILIKE %s ESCAPE '\\'"
+                    ")"
+                )
+                params.extend([term, term, term, term])
+
+            where_clause = " AND ".join(where_sql)
+            total_count = conn.execute(
+                f"""
+                SELECT COUNT(*) AS cnt
+                FROM reports r
+                LEFT JOIN registered_tokens t ON t.token_hash = r.token_hash
+                WHERE {where_clause}
+                """,
+                params,
+            ).fetchone()["cnt"]
+
+            sql = f"""
                 SELECT
                     r.id,
                     r.case_code,
@@ -1163,15 +1377,11 @@ def logs_reports(
                     t.encrypted_token AS registered_token
                 FROM reports r
                 LEFT JOIN registered_tokens t ON t.token_hash = r.token_hash
-                WHERE 1=1
+                WHERE {where_clause}
+                ORDER BY r.id DESC
+                LIMIT %s OFFSET %s
             """
-            params = []
-            if search and search.strip():
-                term = f"%{search.strip()}%"
-                sql += " AND (r.case_code ILIKE %s OR r.category ILIKE %s OR r.details ILIKE %s OR COALESCE(t.full_name, '') ILIKE %s)"
-                params.extend([term, term, term, term])
-            sql += " ORDER BY r.id DESC LIMIT 100"
-            rows = conn.execute(sql, params).fetchall()
+            rows = conn.execute(sql, [*params, limit, offset]).fetchall()
 
             reports = []
             for row in rows:
@@ -1181,11 +1391,213 @@ def logs_reports(
                     item["registered_token"] = None
                 reports.append(item)
 
-        return {"role": staff_role, "reports": reports, "count": len(reports)}
+        return {
+            "role": staff_role,
+            "reports": reports,
+            "count": len(reports),
+            "total_count": total_count,
+            "limit": limit,
+            "offset": offset,
+        }
     except HTTPException:
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed loading reports: {exc}")
+
+
+@app.get("/api/logs/daily-submissions")
+def logs_daily_submissions(
+    days: int = Query(default=30, ge=1, le=365),
+    date_from: Optional[str] = Query(default=None),
+    date_to: Optional[str] = Query(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
+):
+    """Return daily counts for submissions, urgency, counseling, and revoked tokens."""
+    role = resolve_staff_role(x_director_password, x_counselor_password)
+    start_iso, end_iso = _parse_date_range(days if not date_from else None, date_from, date_to)
+    try:
+        with get_conn() as conn:
+            rep_where = ["1=1"]
+            rep_params = []
+            if start_iso:
+                rep_where.append("created_at >= %s")
+                rep_params.append(start_iso)
+            if end_iso:
+                rep_where.append("created_at <= %s")
+                rep_params.append(end_iso)
+            rep_rows = conn.execute(
+                f"SELECT source_type, urgency, needs_counseling, created_at FROM reports WHERE {' AND '.join(rep_where)}",
+                rep_params,
+            ).fetchall()
+
+            tok_where = ["1=1"]
+            tok_params = []
+            if start_iso:
+                tok_where.append("created_at >= %s")
+                tok_params.append(start_iso)
+            if end_iso:
+                tok_where.append("created_at <= %s")
+                tok_params.append(end_iso)
+            tok_rows = conn.execute(
+                f"SELECT is_revoked, created_at FROM registered_tokens WHERE {' AND '.join(tok_where)}",
+                tok_params,
+            ).fetchall()
+
+        buckets: dict[str, dict] = {}
+
+        def ensure_day(day_key: str):
+            if day_key not in buckets:
+                buckets[day_key] = {
+                    "date": day_key,
+                    "total": 0,
+                    "STUDENT_TOKEN": 0,
+                    "PARENT_TOKEN": 0,
+                    "HIGH_urgency": 0,
+                    "needs_counseling": 0,
+                    "revoked_tokens": 0,
+                }
+            return buckets[day_key]
+
+        for r in rep_rows:
+            day_key = (r["created_at"] or "")[:10] or "unknown"
+            b = ensure_day(day_key)
+            b["total"] += 1
+            if r["source_type"] == "STUDENT_TOKEN":
+                b["STUDENT_TOKEN"] += 1
+            elif r["source_type"] == "PARENT_TOKEN":
+                b["PARENT_TOKEN"] += 1
+            if (r["urgency"] or "").upper() == "HIGH":
+                b["HIGH_urgency"] += 1
+            if r.get("needs_counseling"):
+                b["needs_counseling"] += 1
+
+        for t in tok_rows:
+            if t.get("is_revoked"):
+                day_key = (t["created_at"] or "")[:10] or "unknown"
+                ensure_day(day_key)["revoked_tokens"] += 1
+
+        series = [buckets[k] for k in sorted(buckets.keys(), reverse=True)]
+        return {"role": role, "days": series, "total_days": len(series)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed computing daily submissions: {exc}")
+
+
+@app.get("/api/logs/name-analysis")
+def logs_name_analysis(
+    name: Optional[str] = Query(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
+):
+    """Cross-correlate normalized names across roster, tokens, reports, and audit logs."""
+    staff_role = resolve_staff_role(x_director_password, x_counselor_password)
+    query_norm = normalize_name(name)
+    try:
+        with get_conn() as conn:
+            roster_rows = conn.execute("SELECT id, student_code, full_name, grade_section, is_active FROM roster_students").fetchall()
+            token_rows = conn.execute("SELECT id, role, full_name, grade_section, token_hash, is_revoked, created_at FROM registered_tokens").fetchall()
+            report_rows = conn.execute(
+                """
+                SELECT r.id, r.case_code, r.source_type, r.category, r.urgency, r.status,
+                       r.child_name, r.show_child_name, r.details, r.created_at, t.full_name AS token_name
+                FROM reports r
+                LEFT JOIN registered_tokens t ON t.token_hash = r.token_hash
+                """
+            ).fetchall()
+            audit_rows = conn.execute(
+                "SELECT id, actor_role, action, target_ref, details_json, created_at FROM audit_logs ORDER BY id DESC LIMIT 500"
+            ).fetchall()
+
+        profiles: dict[str, dict] = {}
+
+        def ensure_profile(norm_key: str, display_name: str):
+            if norm_key not in profiles:
+                profiles[norm_key] = {
+                    "normalized_name": norm_key,
+                    "display_name": display_name,
+                    "watched_match": any(w in norm_key for w in WATCHED_NAMES),
+                    "roster_matches": [],
+                    "tokens": [],
+                    "reports": [],
+                    "audit_hits": [],
+                    "anomalies": [],
+                }
+            return profiles[norm_key]
+
+        for r in roster_rows:
+            nk = normalize_name(r["full_name"])
+            if not nk:
+                continue
+            p = ensure_profile(nk, r["full_name"])
+            p["roster_matches"].append(dict(r))
+
+        for t in token_rows:
+            nk = normalize_name(t["full_name"])
+            if not nk:
+                continue
+            p = ensure_profile(nk, t["full_name"])
+            p["tokens"].append({
+                "id": t["id"],
+                "role": t["role"],
+                "grade_section": t["grade_section"],
+                "token_hash": t["token_hash"][:12],
+                "is_revoked": t["is_revoked"],
+                "created_at": t["created_at"],
+            })
+
+        for rep in report_rows:
+            candidates = [rep.get("child_name"), rep.get("token_name") if staff_role == "DIRECTOR" else None]
+            for cand in candidates:
+                nk = normalize_name(cand)
+                if not nk:
+                    continue
+                p = ensure_profile(nk, cand)
+                p["reports"].append({
+                    "id": rep["id"],
+                    "case_code": rep["case_code"],
+                    "source_type": rep["source_type"],
+                    "category": rep["category"],
+                    "urgency": rep["urgency"],
+                    "status": rep["status"],
+                    "created_at": rep["created_at"],
+                })
+
+        for a in audit_rows:
+            details_txt = a.get("details_json") or ""
+            target_txt = a.get("target_ref") or ""
+            for nk, p in profiles.items():
+                if nk in details_txt.lower() or nk in target_txt.lower():
+                    p["audit_hits"].append({
+                        "id": a["id"],
+                        "action": a["action"],
+                        "target_ref": a["target_ref"],
+                        "created_at": a["created_at"],
+                    })
+
+        results = []
+        for nk, p in profiles.items():
+            if query_norm and query_norm not in nk:
+                continue
+            if len(p["tokens"]) >= 3:
+                p["anomalies"].append("MULTIPLE_TOKENS_ISSUED")
+            if len(p["reports"]) >= 5:
+                p["anomalies"].append("HIGH_SUBMISSION_BURST")
+            if any(t.get("is_revoked") for t in p["tokens"]):
+                p["anomalies"].append("HAS_REVOKED_TOKEN")
+            if not p["roster_matches"] and any(t.get("role") == "STUDENT" for t in p["tokens"]):
+                p["anomalies"].append("STUDENT_TOKEN_NOT_ON_ROSTER")
+            if p["watched_match"]:
+                p["anomalies"].append("WATCHED_NAME_HIT")
+            results.append(p)
+
+        results.sort(key=lambda x: (len(x["anomalies"]), len(x["reports"]), len(x["tokens"])), reverse=True)
+        return {"role": staff_role, "query": name or "", "profiles": results[:100], "count": len(results)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Name analysis failed: {exc}")
 
 
 class LogsSubmitAsTokenRequest(BaseModel):
