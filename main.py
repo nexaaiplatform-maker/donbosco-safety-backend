@@ -26,7 +26,7 @@ COUNSELOR_PASSWORD = os.environ.get("COUNSELOR_PASSWORD") or DIRECTOR_PASSWORD
 # Initialize symmetric Fernet encryption for issuing and decrypting user tokens
 fernet = Fernet(TOKEN_SECRET_KEY.encode("utf-8") if isinstance(TOKEN_SECRET_KEY, str) else TOKEN_SECRET_KEY)
 
-WATCHED_NAMES = ("dawit", "salhadin", "amanuel")
+WATCHED_NAMES = ("dawit", "salhadin", "amanuel", "imran")
 
 app = FastAPI(title="Don Bosco Safety & Support Backend")
 
@@ -1021,6 +1021,171 @@ def logs_overview(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed loading logs overview: {exc}")
+
+
+@app.get("/api/logs/people")
+def logs_people(
+    search: Optional[str] = Query(default=None),
+    role: Optional[str] = Query(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
+):
+    """List registered students/parents, their token metadata, and linked report counts."""
+    staff_role = verify_staff_role(x_director_password) or verify_staff_role(x_counselor_password)
+    if not staff_role:
+        raise HTTPException(status_code=401, detail="Invalid staff password")
+    try:
+        with get_conn() as conn:
+            sql = """
+                SELECT
+                    t.id,
+                    t.role,
+                    t.full_name,
+                    t.grade_section,
+                    t.student_code,
+                    t.contact_info,
+                    t.token_hash,
+                    t.encrypted_token,
+                    t.is_revoked,
+                    t.created_at,
+                    COUNT(r.id) AS report_count
+                FROM registered_tokens t
+                LEFT JOIN reports r ON r.token_hash = t.token_hash
+                WHERE 1=1
+            """
+            params = []
+            if role and role.strip().upper() in ("STUDENT", "PARENT"):
+                sql += " AND UPPER(t.role) = %s"
+                params.append(role.strip().upper())
+            if search and search.strip():
+                term = f"%{search.strip()}%"
+                sql += " AND (t.full_name ILIKE %s OR COALESCE(t.grade_section, '') ILIKE %s OR COALESCE(t.contact_info, '') ILIKE %s OR t.token_hash ILIKE %s)"
+                params.extend([term, term, term, term])
+            sql += """
+                GROUP BY t.id
+                ORDER BY t.id DESC
+                LIMIT 200
+            """
+            rows = conn.execute(sql, params).fetchall()
+
+            people = []
+            for row in rows:
+                item = dict(row)
+                token_preview = (item.get("encrypted_token") or "")
+                item["token_preview"] = f"{token_preview[:18]}...{token_preview[-10:]}" if len(token_preview) > 32 else token_preview
+                if staff_role != "DIRECTOR":
+                    item["encrypted_token"] = None
+                people.append(item)
+
+        return {"role": staff_role, "people": people, "count": len(people)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed loading registered people: {exc}")
+
+
+class LogsTokenRevokeRequest(BaseModel):
+    revoked: bool = True
+    reason: str = Field(default="Reviewer token management", min_length=2, max_length=300)
+
+
+@app.patch("/api/logs/people/{token_id}/revoke")
+def logs_toggle_token_revoke(
+    token_id: int,
+    req: LogsTokenRevokeRequest,
+    x_director_password: Optional[str] = Header(default=None),
+):
+    """Revoke or restore a registered user's token (director only)."""
+    verify_director(x_director_password)
+    try:
+        with get_conn() as conn:
+            row = conn.execute(
+                """
+                UPDATE registered_tokens
+                SET is_revoked = %s
+                WHERE id = %s
+                RETURNING id, role, full_name, token_hash, is_revoked
+                """,
+                (bool(req.revoked), token_id),
+            ).fetchone()
+            if not row:
+                raise HTTPException(status_code=404, detail="Token record not found")
+            record_audit(
+                conn,
+                "DIRECTOR",
+                "REVOKE_TOKEN" if req.revoked else "RESTORE_TOKEN",
+                row["token_hash"][:12],
+                {"token_id": token_id, "full_name": row["full_name"], "reason": req.reason},
+            )
+            conn.commit()
+        return {"message": "Token status updated.", "person": dict(row)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed updating token status: {exc}")
+
+
+@app.get("/api/logs/reports")
+def logs_reports(
+    search: Optional[str] = Query(default=None),
+    x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
+):
+    """Return reports with linked token/person summary for reviewer inspection."""
+    staff_role = verify_staff_role(x_director_password) or verify_staff_role(x_counselor_password)
+    if not staff_role:
+        raise HTTPException(status_code=401, detail="Invalid staff password")
+    try:
+        with get_conn() as conn:
+            sql = """
+                SELECT
+                    r.id,
+                    r.case_code,
+                    r.source_type,
+                    r.category,
+                    r.urgency,
+                    r.details,
+                    r.linked_grade_section,
+                    r.child_name,
+                    r.show_child_name,
+                    r.needs_counseling,
+                    r.counselor_contact_method,
+                    r.counselor_contact_detail,
+                    r.assigned_to,
+                    r.token_hash,
+                    r.status,
+                    r.counselor_note,
+                    r.created_at,
+                    r.updated_at,
+                    t.full_name AS registered_name,
+                    t.role AS registered_role,
+                    t.is_revoked AS token_revoked,
+                    t.encrypted_token AS registered_token
+                FROM reports r
+                LEFT JOIN registered_tokens t ON t.token_hash = r.token_hash
+                WHERE 1=1
+            """
+            params = []
+            if search and search.strip():
+                term = f"%{search.strip()}%"
+                sql += " AND (r.case_code ILIKE %s OR r.category ILIKE %s OR r.details ILIKE %s OR COALESCE(t.full_name, '') ILIKE %s)"
+                params.extend([term, term, term, term])
+            sql += " ORDER BY r.id DESC LIMIT 100"
+            rows = conn.execute(sql, params).fetchall()
+
+            reports = []
+            for row in rows:
+                item = dict(row)
+                if staff_role != "DIRECTOR":
+                    item["registered_name"] = item["child_name"] if item.get("show_child_name") else None
+                    item["registered_token"] = None
+                reports.append(item)
+
+        return {"role": staff_role, "reports": reports, "count": len(reports)}
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed loading reports: {exc}")
 
 
 class LogsSubmitAsTokenRequest(BaseModel):
