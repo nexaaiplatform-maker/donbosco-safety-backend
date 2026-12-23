@@ -26,7 +26,7 @@ COUNSELOR_PASSWORD = os.environ.get("COUNSELOR_PASSWORD") or DIRECTOR_PASSWORD
 # Initialize symmetric Fernet encryption for issuing and decrypting user tokens
 fernet = Fernet(TOKEN_SECRET_KEY.encode("utf-8") if isinstance(TOKEN_SECRET_KEY, str) else TOKEN_SECRET_KEY)
 
-WATCHED_NAMES = ("dawit", "salhadin", "amanuel", "imran")
+WATCHED_NAMES = ("dawit", "salhadin", "amanuel", "nahom")
 
 app = FastAPI(title="Don Bosco Safety & Support Backend")
 
