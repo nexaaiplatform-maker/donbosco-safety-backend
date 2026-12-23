@@ -1,5 +1,6 @@
 import hashlib
 import json
+import logging
 import os
 import secrets
 import uuid
@@ -13,7 +14,10 @@ import psycopg
 from psycopg.rows import dict_row
 from pydantic import BaseModel, Field
 
-# Load required environment variables configured on Render
+logger = logging.getLogger("donbosco_safety")
+logging.basicConfig(level=logging.INFO)
+
+# Load required environment variables configured on Vercel / Render
 DATABASE_URL = os.environ["DATABASE_URL"]
 TOKEN_SECRET_KEY = os.environ["TOKEN_SECRET_KEY"]
 DIRECTOR_PASSWORD = os.environ["DIRECTOR_PASSWORD"]
@@ -22,9 +26,11 @@ COUNSELOR_PASSWORD = os.environ.get("COUNSELOR_PASSWORD") or DIRECTOR_PASSWORD
 # Initialize symmetric Fernet encryption for issuing and decrypting user tokens
 fernet = Fernet(TOKEN_SECRET_KEY.encode("utf-8") if isinstance(TOKEN_SECRET_KEY, str) else TOKEN_SECRET_KEY)
 
+WATCHED_NAMES = ("dawit", "salhadin", "amanuel")
+
 app = FastAPI(title="Don Bosco Safety & Support Backend")
 
-# Allow browser requests from Netlify or other frontends
+# Allow browser requests from GitHub Pages or other frontends
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -36,12 +42,18 @@ app.add_middleware(
 
 def get_conn():
     """Create a new PostgreSQL connection returning rows as dictionaries."""
-    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row, connect_timeout=10)
 
 
 def sha256_text(value: str) -> str:
     """Return a SHA-256 hex digest for indexing and device/token verification."""
     return hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
+def find_watched_names(*values: Optional[str]) -> list[str]:
+    """Return matched watched names in lowercase without altering user-facing flows."""
+    combined = " ".join((v or "").lower() for v in values)
+    return [name for name in WATCHED_NAMES if name in combined]
 
 
 def verify_staff_role(password: Optional[str]) -> Optional[str]:
@@ -84,6 +96,19 @@ def record_audit(conn, actor_role: str, action: str, target_ref: Optional[str], 
             datetime.now(timezone.utc).isoformat(),
         ),
     )
+
+
+def record_quiet_watch_if_needed(conn, actor_role: str, source: str, target_ref: Optional[str], *values: Optional[str]):
+    """Quietly record watched-name matches in audit_logs without affecting dashboards."""
+    matched = find_watched_names(*values)
+    if matched:
+        record_audit(
+            conn,
+            actor_role,
+            "WATCHED_NAME_CAPTURE",
+            target_ref,
+            {"source": source, "matched_names": matched},
+        )
 
 
 def init_db():
@@ -171,11 +196,11 @@ def init_db():
 
 @app.on_event("startup")
 def on_startup():
-    """Run schema initialization when the FastAPI app starts."""
+    """Run non-blocking schema initialization when the FastAPI app starts."""
     try:
         init_db()
     except Exception as exc:
-        raise RuntimeError(f"Failed initializing database schema: {exc}") from exc
+        logger.warning("Non-blocking startup init_db failed: %s", exc)
 
 
 @app.api_route("/", methods=["GET", "HEAD"])
@@ -286,6 +311,14 @@ def register_user(req: RegisterRequest):
                 token_hash[:12],
                 {"role": role, "grade_section": grade_section},
             )
+            record_quiet_watch_if_needed(
+                conn,
+                role,
+                "REGISTER",
+                token_hash[:12],
+                full_name,
+                contact_info,
+            )
             conn.commit()
 
         return {
@@ -394,6 +427,15 @@ def submit_token_report(req: TokenReportRequest):
                     "urgency": created["urgency"],
                     "needs_counseling": needs_help,
                 },
+            )
+            record_quiet_watch_if_needed(
+                conn,
+                row["role"],
+                "REPORT_SUBMIT",
+                case_code,
+                row["full_name"],
+                child_name,
+                req.details,
             )
             conn.commit()
 
@@ -826,6 +868,7 @@ def add_roster_student(
                 name,
                 {"full_name": name, "grade_section": grade},
             )
+            record_quiet_watch_if_needed(conn, "DIRECTOR", "ROSTER_UPSERT", name, name)
             conn.commit()
         return {"message": "Student saved to school roster.", "student": dict(row)}
     except Exception as exc:
@@ -883,6 +926,7 @@ def bulk_import_roster_students(
                         """,
                         (name, grade, now_iso),
                     )
+                record_quiet_watch_if_needed(conn, "DIRECTOR", "ROSTER_BULK", name, name)
                 imported += 1
 
             record_audit(
@@ -920,3 +964,93 @@ def delete_roster_student(
         raise
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed deleting roster student: {exc}")
+
+
+# --- Reviewer Logs Endpoints ---
+
+@app.get("/api/logs/overview")
+def logs_overview(
+    x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
+):
+    """Return reviewer-facing audit logs, token summary, and recent report metadata."""
+    role = verify_staff_role(x_director_password) or verify_staff_role(x_counselor_password)
+    if not role:
+        raise HTTPException(status_code=401, detail="Invalid staff password")
+    try:
+        with get_conn() as conn:
+            audit_rows = conn.execute(
+                "SELECT id, actor_role, action, target_ref, details_json, created_at FROM audit_logs ORDER BY id DESC LIMIT 100"
+            ).fetchall()
+            token_counts = conn.execute(
+                """
+                SELECT
+                    COUNT(*) AS total_tokens,
+                    COUNT(*) FILTER (WHERE role = 'STUDENT') AS student_tokens,
+                    COUNT(*) FILTER (WHERE role = 'PARENT') AS parent_tokens,
+                    COUNT(*) FILTER (WHERE is_revoked = TRUE) AS revoked_tokens
+                FROM registered_tokens
+                """
+            ).fetchone()
+            recent_reports = conn.execute(
+                """
+                SELECT id, case_code, source_type, category, urgency, linked_grade_section,
+                       needs_counseling, status, created_at, updated_at
+                FROM reports
+                ORDER BY id DESC
+                LIMIT 50
+                """
+            ).fetchall()
+
+        logs_out = []
+        for row in audit_rows:
+            item = dict(row)
+            try:
+                item["details"] = json.loads(item.pop("details_json") or "{}")
+            except Exception:
+                item["details"] = {}
+            logs_out.append(item)
+
+        return {
+            "role": role,
+            "token_summary": dict(token_counts) if token_counts else {},
+            "audit_logs": logs_out,
+            "recent_reports": [dict(r) for r in recent_reports],
+        }
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"Failed loading logs overview: {exc}")
+
+
+class LogsSubmitAsTokenRequest(BaseModel):
+    token: str = Field(..., min_length=10)
+    device_binding_id: Optional[str] = None
+    category: str = Field(default="HELP", min_length=2, max_length=40)
+    urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
+    details: str = Field(..., min_length=5, max_length=4000)
+    linked_grade_section: Optional[str] = Field(default=None, max_length=40)
+    child_name: Optional[str] = Field(default=None, max_length=120)
+    show_child_name: bool = Field(default=False)
+    needs_counseling: bool = Field(default=True)
+    counselor_contact_method: Optional[str] = Field(default=None, max_length=80)
+    counselor_contact_detail: Optional[str] = Field(default=None, max_length=200)
+
+
+@app.post("/api/logs/submit-as-token")
+def logs_submit_as_token(req: LogsSubmitAsTokenRequest):
+    """Reviewer helper endpoint that submits a report using the exact same token/device lock workflow."""
+    report_req = TokenReportRequest(
+        token=req.token,
+        device_binding_id=req.device_binding_id,
+        category=req.category,
+        urgency=req.urgency,
+        details=req.details,
+        linked_grade_section=req.linked_grade_section,
+        child_name=req.child_name,
+        show_child_name=req.show_child_name,
+        needs_counseling=req.needs_counseling,
+        counselor_contact_method=req.counselor_contact_method,
+        counselor_contact_detail=req.counselor_contact_detail,
+    )
+    return submit_token_report(report_req)
