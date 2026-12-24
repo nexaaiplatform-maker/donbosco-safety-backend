@@ -1691,28 +1691,53 @@ def logs_submit_as_token(
                 raise HTTPException(status_code=404, detail=f"No active token found for name '{raw_input}'")
             raw_input = match_row["encrypted_token"]
 
-        _, token_hash, row = _validate_token_and_device(conn, raw_input, req.device_binding_id, False)
+        try:
+            _, token_hash, row = _validate_token_and_device(conn, raw_input, req.device_binding_id, False)
+        except HTTPException as exc:
+            if exc.status_code != 401:
+                raise
+            # Fallback: match by stored encrypted_token or sha256 hash if key rotated
+            fallback_row = conn.execute(
+                """
+                SELECT id, role, full_name, grade_section, token_hash, encrypted_token, is_revoked
+                FROM registered_tokens
+                WHERE is_revoked = FALSE
+                  AND (encrypted_token = %s OR token_hash = %s)
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (raw_input, sha256_text(raw_input)),
+            ).fetchone()
+            if not fallback_row:
+                raise
+            token_hash = fallback_row["token_hash"]
+            row = fallback_row
+
         now_iso = datetime.now(timezone.utc).isoformat()
         case_code = f"DBHS-{uuid.uuid4().hex[:6].upper()}"
         source_type = "STUDENT_TOKEN" if row["role"] == "STUDENT" else "PARENT_TOKEN"
+        category = req.category.strip().upper()
+        urgency = req.urgency.strip().upper()
+        needs_help = bool(req.needs_counseling) or category == "HELP"
         created = conn.execute(
             """
             INSERT INTO reports (
                 case_code, source_type, category, urgency, details,
-                linked_grade_section, needs_counseling, assigned_to, token_hash,
+                linked_grade_section, child_name, show_child_name,
+                needs_counseling, assigned_to, token_hash,
                 status, counselor_note, created_at, updated_at
             )
-            VALUES (%s, %s, %s, %s, %s, %s, %s, '', %s, 'NEW', '', %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, NULL, FALSE, %s, '', %s, 'NEW', '', %s, %s)
             RETURNING id, case_code, category, urgency, status, created_at
             """,
             (
                 case_code,
                 source_type,
-                req.category.strip().upper(),
-                req.urgency.strip().upper(),
+                category,
+                urgency,
                 req.details.strip(),
                 (req.linked_grade_section or row["grade_section"] or "").strip().upper() or None,
-                bool(req.needs_counseling),
+                needs_help,
                 token_hash,
                 now_iso,
                 now_iso,
