@@ -270,6 +270,17 @@ def init_db():
             )
             """
         )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS thread_messages (
+                id SERIAL PRIMARY KEY,
+                case_code TEXT NOT NULL,
+                sender_role TEXT NOT NULL,
+                message TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
         conn.execute("ALTER TABLE roster_students ALTER COLUMN student_code DROP NOT NULL")
         conn.execute("ALTER TABLE roster_students ADD COLUMN IF NOT EXISTS created_at TEXT NOT NULL DEFAULT ''")
         conn.execute("ALTER TABLE registered_tokens ADD COLUMN IF NOT EXISTS role TEXT NOT NULL DEFAULT 'STUDENT'")
@@ -281,6 +292,7 @@ def init_db():
         conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS counselor_contact_method TEXT")
         conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS counselor_contact_detail TEXT")
         conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS assigned_to TEXT NOT NULL DEFAULT ''")
+        conn.execute("ALTER TABLE reports ADD COLUMN IF NOT EXISTS group_tag TEXT NOT NULL DEFAULT ''")
         conn.commit()
 
 
@@ -667,7 +679,7 @@ def _build_dashboard_payload(conn, status: Optional[str], category: Optional[str
         "role": viewer_role,
         "summary": summary,
         "reports": filtered,
-        "audit_logs": [dict(a) for a in audit_logs],
+        "audit_logs": [] if viewer_role in ("DIRECTOR", "COUNSELOR") else [dict(a) for a in audit_logs],
     }
 
 
@@ -706,9 +718,10 @@ def counselor_dashboard(
 
 
 class UpdateReportRequest(BaseModel):
-    status: str = Field(..., pattern="^(NEW|IN_REVIEW|COUNSELOR_ASSIGNED|RESOLVED)$")
+    status: str = Field(..., pattern="^(NEW|IN_REVIEW|ON_HOLD|COUNSELOR_ASSIGNED|RESOLVED)$")
     counselor_note: str = Field(default="", max_length=2000)
     assigned_to: Optional[str] = Field(default=None, max_length=120)
+    group_tag: Optional[str] = Field(default=None, max_length=80)
 
 
 @app.patch("/api/director/reports/{report_id}")
@@ -717,25 +730,26 @@ def update_report(
     req: UpdateReportRequest,
     x_director_password: Optional[str] = Header(default=None),
 ):
-    """Update a report's status, assignment, and director notes."""
+    """Update a report's status, assignment, group tag, and director notes."""
     verify_director(x_director_password)
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
         with get_conn() as conn:
-            current = conn.execute("SELECT assigned_to FROM reports WHERE id = %s", (report_id,)).fetchone()
+            current = conn.execute("SELECT assigned_to, group_tag FROM reports WHERE id = %s", (report_id,)).fetchone()
             if not current:
                 raise HTTPException(status_code=404, detail="Report not found")
             next_assigned = req.assigned_to.strip() if req.assigned_to is not None else (current["assigned_to"] or "")
+            next_group = req.group_tag.strip() if req.group_tag is not None else (current["group_tag"] or "")
             updated = conn.execute(
                 """
                 UPDATE reports
-                SET status = %s, counselor_note = %s, assigned_to = %s, updated_at = %s
+                SET status = %s, counselor_note = %s, assigned_to = %s, group_tag = %s, updated_at = %s
                 WHERE id = %s
-                RETURNING id, case_code, status, counselor_note, assigned_to, updated_at
+                RETURNING id, case_code, status, counselor_note, assigned_to, group_tag, updated_at
                 """,
-                (req.status, req.counselor_note, next_assigned, now_iso, report_id),
+                (req.status, req.counselor_note, next_assigned, next_group, now_iso, report_id),
             ).fetchone()
-            record_audit(conn, "DIRECTOR", "UPDATE_REPORT", updated["case_code"], {"status": req.status})
+            record_audit(conn, "DIRECTOR", "UPDATE_REPORT", updated["case_code"], {"status": req.status, "group_tag": next_group})
             conn.commit()
         return {"message": "Report updated.", "report": dict(updated)}
     except HTTPException:
@@ -750,25 +764,26 @@ def counselor_update_report(
     req: UpdateReportRequest,
     x_counselor_password: Optional[str] = Header(default=None),
 ):
-    """Allow counselors and coordinators to update case status, assignment, and counseling notes."""
+    """Allow counselors and coordinators to update case status, assignment, group tag, and notes."""
     verify_counselor_strict(x_counselor_password)
     now_iso = datetime.now(timezone.utc).isoformat()
     try:
         with get_conn() as conn:
-            current = conn.execute("SELECT assigned_to FROM reports WHERE id = %s", (report_id,)).fetchone()
+            current = conn.execute("SELECT assigned_to, group_tag FROM reports WHERE id = %s", (report_id,)).fetchone()
             if not current:
                 raise HTTPException(status_code=404, detail="Report not found")
             next_assigned = req.assigned_to.strip() if req.assigned_to is not None else (current["assigned_to"] or "")
+            next_group = req.group_tag.strip() if req.group_tag is not None else (current["group_tag"] or "")
             updated = conn.execute(
                 """
                 UPDATE reports
-                SET status = %s, counselor_note = %s, assigned_to = %s, updated_at = %s
+                SET status = %s, counselor_note = %s, assigned_to = %s, group_tag = %s, updated_at = %s
                 WHERE id = %s
-                RETURNING id, case_code, status, counselor_note, assigned_to, updated_at
+                RETURNING id, case_code, status, counselor_note, assigned_to, group_tag, updated_at
                 """,
-                (req.status, req.counselor_note, next_assigned, now_iso, report_id),
+                (req.status, req.counselor_note, next_assigned, next_group, now_iso, report_id),
             ).fetchone()
-            record_audit(conn, "COUNSELOR", "COUNSELOR_UPDATE_REPORT", updated["case_code"], {"status": req.status})
+            record_audit(conn, "COUNSELOR", "COUNSELOR_UPDATE_REPORT", updated["case_code"], {"status": req.status, "group_tag": next_group})
             conn.commit()
         return {"message": "Counseling case updated.", "report": dict(updated)}
     except HTTPException:
@@ -777,78 +792,75 @@ def counselor_update_report(
         raise HTTPException(status_code=500, detail=f"Failed updating case: {exc}")
 
 
-class DirectorLookupTokenRequest(BaseModel):
-    token: str = Field(..., min_length=10)
-    report_id: Optional[int] = None
-    reason: str = Field(default="Director identity verification", min_length=2, max_length=500)
+# --- Anonymous Two-Way Thread (Chat by Case Code) ---
+
+class ThreadReplyRequest(BaseModel):
+    case_code: str = Field(..., min_length=4, max_length=40)
+    message: str = Field(..., min_length=1, max_length=2000)
+    token: Optional[str] = None
+    device_binding_id: Optional[str] = None
 
 
-@app.post("/api/director/lookup-token")
-def director_lookup_token(
-    req: DirectorLookupTokenRequest,
+@app.get("/api/thread/{case_code}")
+def get_thread_messages(
+    case_code: str,
+    token: Optional[str] = Query(default=None),
+    device_binding_id: Optional[str] = Query(default=None),
     x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
 ):
-    """Decrypt a student or parent token so the director can view the registered name."""
-    verify_director(x_director_password)
-    raw_token = req.token.strip()
-    token_hash = sha256_text(raw_token)
-    try:
-        decrypted_raw = fernet.decrypt(raw_token.encode("utf-8")).decode("utf-8")
-        payload = json.loads(decrypted_raw)
-    except (InvalidToken, ValueError, json.JSONDecodeError):
-        raise HTTPException(status_code=400, detail="Token could not be decrypted")
-
-    try:
-        with get_conn() as conn:
-            token_row = conn.execute(
-                "SELECT id, role, full_name, grade_section, student_code, contact_info, created_at FROM registered_tokens WHERE token_hash = %s",
-                (token_hash,),
-            ).fetchone()
-            target_ref = token_hash[:12]
-            if req.report_id:
-                rep = conn.execute("SELECT case_code FROM reports WHERE id = %s", (req.report_id,)).fetchone()
-                if rep:
-                    target_ref = rep["case_code"]
-            record_audit(conn, "DIRECTOR", "DECRYPT_TOKEN_LOOKUP", target_ref, {"reason": req.reason})
-            conn.commit()
-        identity = {
-            "role": token_row["role"] if token_row else payload.get("role"),
-            "full_name": token_row["full_name"] if token_row else payload.get("full_name"),
-            "grade_section": token_row["grade_section"] if token_row else payload.get("grade_section"),
-            "student_code": token_row["student_code"] if token_row else payload.get("student_code"),
-            "contact_info": token_row["contact_info"] if token_row else payload.get("contact_info"),
-            "issued_at": token_row["created_at"] if token_row else payload.get("issued_at"),
-        }
-        return {"case_code": target_ref, "audit_recorded": True, "identity": identity}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Token lookup failed: {exc}")
+    """Fetch anonymous two-way messages for a case (staff header or owner token)."""
+    clean_code = case_code.strip().upper()
+    with get_conn() as conn:
+        if x_director_password or x_counselor_password:
+            resolve_staff_role(x_director_password, x_counselor_password)
+        else:
+            if not token:
+                raise HTTPException(status_code=401, detail="Authentication required")
+            _, token_hash, _ = _validate_token_and_device(conn, token, device_binding_id, False)
+            rep = conn.execute("SELECT token_hash FROM reports WHERE case_code = %s", (clean_code,)).fetchone()
+            if not rep or rep["token_hash"] != token_hash:
+                raise HTTPException(status_code=403, detail="Not authorized for this case thread")
+        rows = conn.execute(
+            "SELECT id, case_code, sender_role, message, created_at FROM thread_messages WHERE case_code = %s ORDER BY id ASC",
+            (clean_code,),
+        ).fetchall()
+    return {"case_code": clean_code, "messages": [dict(r) for r in rows]}
 
 
-class DirectorDecryptReportRequest(BaseModel):
-    report_id: int
-    reason: str = Field(default="Authorized director safety/counseling review", min_length=2, max_length=500)
-
-
-@app.post("/api/director/decrypt-token")
-def director_decrypt_report_token(
-    req: DirectorDecryptReportRequest,
+@app.post("/api/thread/reply")
+def post_thread_reply(
+    req: ThreadReplyRequest,
     x_director_password: Optional[str] = Header(default=None),
+    x_counselor_password: Optional[str] = Header(default=None),
 ):
-    """Decrypt the student token associated with a specific report ID."""
-    verify_director(x_director_password)
-    try:
-        with get_conn() as conn:
-            rep = conn.execute("SELECT id, case_code, token_hash FROM reports WHERE id = %s", (req.report_id,)).fetchone()
-            if not rep or not rep["token_hash"]:
-                raise HTTPException(status_code=404, detail="Report or associated token not found")
-            tok = conn.execute(
-                "SELECT role, full_name, grade_section, student_code, contact_info, encrypted_token, created_at FROM registered_tokens WHERE token_hash = %s",
-                (rep["token_hash"],),
-            ).fetchone()
-            if not tok:
-                raise HTTPException(status_code=404, detail="Token record not found")
+    """Append a reply to an anonymous case thread from staff or the case owner."""
+    clean_code = req.case_code.strip().upper()
+    msg_text = req.message.strip()
+    now_iso = datetime.now(timezone.utc).isoformat()
+    with get_conn() as conn:
+        if x_director_password or x_counselor_password:
+            sender_role = resolve_staff_role(x_director_password, x_counselor_password)
+        else:
+            if not req.token:
+                raise HTTPException(status_code=401, detail="Authentication required")
+            _, token_hash, user_row = _validate_token_and_device(conn, req.token, req.device_binding_id, False)
+            rep = conn.execute("SELECT token_hash FROM reports WHERE case_code = %s", (clean_code,)).fetchone()
+            if not rep or rep["token_hash"] != token_hash:
+                raise HTTPException(status_code=403, detail="Not authorized for this case thread")
+            sender_role = user_row["role"]
+
+        created = conn.execute(
+            """
+            INSERT INTO thread_messages (case_code, sender_role, message, created_at)
+            VALUES (%s, %s, %s, %s)
+            RETURNING id, case_code, sender_role, message, created_at
+            """,
+            (clean_code, sender_role, msg_text, now_iso),
+        ).fetchone()
+        record_audit(conn, sender_role, "THREAD_REPLY", clean_code, {"len": len(msg_text)})
+        conn.commit()
+    return {"message": "Reply sent.", "item": dict(created)}
             decrypted_raw = fernet.decrypt(tok["encrypted_token"].encode("utf-8")).decode("utf-8")
             payload = json.loads(decrypted_raw)
             record_audit(conn, "DIRECTOR", "DECRYPT_STUDENT_TOKEN", rep["case_code"], {"reason": req.reason})
