@@ -1672,7 +1672,8 @@ def logs_submit_as_token(
     if not ENABLE_TESTER_ENDPOINTS:
         raise HTTPException(status_code=403, detail="Tester endpoints are disabled in this environment")
     role = resolve_staff_role(x_director_password, x_counselor_password)
-    raw_input = (req.token or "").strip()
+    raw_input = re.sub(r"\s+", "", (req.token or "").strip())
+    name_input = re.sub(r"\s+", " ", (req.token or "").strip())
     with get_conn() as conn:
         # If the user entered a name instead of a Fernet token, look up their latest active token.
         if not raw_input.startswith("gAAAAA"):
@@ -1685,31 +1686,34 @@ def logs_submit_as_token(
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (raw_input,),
+                (name_input,),
             ).fetchone()
-            if not match_row or not match_row["encrypted_token"]:
-                raise HTTPException(status_code=404, detail=f"No active token found for name '{raw_input}'")
-            raw_input = match_row["encrypted_token"]
+            if match_row and match_row["encrypted_token"]:
+                raw_input = re.sub(r"\s+", "", match_row["encrypted_token"])
 
         try:
             _, token_hash, row = _validate_token_and_device(conn, raw_input, req.device_binding_id, False)
         except HTTPException as exc:
             if exc.status_code != 401:
                 raise
-            # Fallback: match by stored encrypted_token or sha256 hash if key rotated
+            # Fallback: match by stored encrypted_token, sha256 hash, or prefix if key rotated
             fallback_row = conn.execute(
                 """
                 SELECT id, role, full_name, grade_section, token_hash, encrypted_token, is_revoked
                 FROM registered_tokens
                 WHERE is_revoked = FALSE
-                  AND (encrypted_token = %s OR token_hash = %s)
+                  AND (
+                    REPLACE(encrypted_token, E'\\n', '') = %s
+                    OR token_hash = %s
+                    OR LEFT(encrypted_token, 32) = LEFT(%s, 32)
+                  )
                 ORDER BY id DESC
                 LIMIT 1
                 """,
-                (raw_input, sha256_text(raw_input)),
+                (raw_input, sha256_text(raw_input), raw_input),
             ).fetchone()
             if not fallback_row:
-                raise
+                raise HTTPException(status_code=401, detail="Invalid or corrupted token")
             token_hash = fallback_row["token_hash"]
             row = fallback_row
 
