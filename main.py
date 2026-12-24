@@ -1672,7 +1672,7 @@ def logs_submit_as_token(
         raise HTTPException(status_code=403, detail="Tester endpoints are disabled in this environment")
     role = resolve_staff_role(x_director_password, x_counselor_password)
     with get_conn() as conn:
-        _, token_hash, row = _validate_token_and_device(conn, req.token, req.device_binding_id, True)
+        _, token_hash, row = _validate_token_and_device(conn, req.token, req.device_binding_id, False)
         now_iso = datetime.now(timezone.utc).isoformat()
         case_code = f"DBHS-{uuid.uuid4().hex[:6].upper()}"
         source_type = "STUDENT_TOKEN" if row["role"] == "STUDENT" else "PARENT_TOKEN"
