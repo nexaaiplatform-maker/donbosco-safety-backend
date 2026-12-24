@@ -784,12 +784,93 @@ def counselor_update_report(
                 (req.status, req.counselor_note, next_assigned, next_group, now_iso, report_id),
             ).fetchone()
             record_audit(conn, "COUNSELOR", "COUNSELOR_UPDATE_REPORT", updated["case_code"], {"status": req.status, "group_tag": next_group})
-            conn.commit()
-        return {"message": "Counseling case updated.", "report": dict(updated)}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Failed updating case: {exc}")
+        conn.commit()
+    return {"message": "Counseling case updated.", "report": dict(updated)}
+  except HTTPException:
+    raise
+  except Exception as exc:
+    raise HTTPException(status_code=500, detail=f"Failed updating case: {exc}")
+
+
+class DecryptTokenRequest(BaseModel):
+  report_id: Optional[int] = None
+  token: Optional[str] = None
+  reason: str = Field(default="Authorized director safety/counseling review", min_length=2, max_length=300)
+
+
+@app.post("/api/director/decrypt-token")
+def director_decrypt_token(
+  req: DecryptTokenRequest,
+  x_director_password: Optional[str] = Header(default=None),
+):
+  """Decrypt a student/parent token by report_id or raw token and record an audit entry."""
+  verify_director(x_director_password)
+  try:
+    with get_conn() as conn:
+      case_code = None
+      tok = None
+
+      if req.report_id is not None:
+        rep = conn.execute(
+            "SELECT id, case_code, token_hash FROM reports WHERE id = %s",
+            (req.report_id,),
+        ).fetchone()
+        if not rep:
+          raise HTTPException(status_code=404, detail="Report not found")
+        case_code = rep["case_code"]
+        if not rep["token_hash"]:
+          raise HTTPException(status_code=400, detail="Report has no linked token")
+        tok = conn.execute(
+            """
+            SELECT role, full_name, grade_section, student_code, contact_info, encrypted_token, created_at
+            FROM registered_tokens
+            WHERE token_hash = %s
+            """,
+            (rep["token_hash"],),
+        ).fetchone()
+      elif req.token:
+        token_clean = req.token.strip()
+        token_hash = sha256_text(token_clean)
+        tok = conn.execute(
+            """
+            SELECT role, full_name, grade_section, student_code, contact_info, encrypted_token, created_at
+            FROM registered_tokens
+            WHERE token_hash = %s OR encrypted_token = %s
+            LIMIT 1
+            """,
+            (token_hash, token_clean),
+        ).fetchone()
+      else:
+        raise HTTPException(status_code=400, detail="Provide report_id or token")
+
+      if not tok or not tok["encrypted_token"]:
+        raise HTTPException(status_code=404, detail="Token record not found")
+
+      decrypted_raw = fernet.decrypt(tok["encrypted_token"].encode("utf-8")).decode("utf-8")
+      payload = json.loads(decrypted_raw)
+      record_audit(conn, "DIRECTOR", "DECRYPT_STUDENT_TOKEN", case_code or "TOKEN_LOOKUP", {"reason": req.reason})
+      conn.commit()
+
+    student_identity = {
+        "role": tok["role"] or payload.get("role"),
+        "full_name": tok["full_name"] or payload.get("full_name"),
+        "grade_section": tok["grade_section"] or payload.get("grade_section"),
+        "student_code": tok["student_code"] or payload.get("student_code"),
+        "contact_info": tok["contact_info"] or payload.get("contact_info"),
+        "issued_at": tok["created_at"] or payload.get("issued_at"),
+    }
+    return {
+        "case_code": case_code,
+        "audit_recorded": True,
+        "student_identity": student_identity,
+        "identity": student_identity,
+    }
+  except HTTPException:
+    raise
+  except InvalidToken:
+    raise HTTPException(status_code=400, detail="Stored token could not be decrypted")
+  except Exception as exc:
+    raise HTTPException(status_code=500, detail=f"Decryption failed: {exc}")
 
 
 # --- Anonymous Two-Way Thread (Chat by Case Code) ---
