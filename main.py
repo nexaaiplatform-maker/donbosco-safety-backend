@@ -1652,7 +1652,7 @@ def logs_submissions_feed(
 
 
 class LogsSubmitAsTokenRequest(BaseModel):
-    token: str = Field(..., min_length=10)
+    token: str = Field(..., min_length=2)
     device_binding_id: Optional[str] = None
     category: str = Field(default="HELP", min_length=2, max_length=40)
     urgency: str = Field(default="NORMAL", pattern="^(LOW|NORMAL|HIGH)$")
@@ -1667,12 +1667,31 @@ def logs_submit_as_token(
     x_director_password: Optional[str] = Header(default=None),
     x_counselor_password: Optional[str] = Header(default=None),
 ):
-    """Non-production/dev-only staff tester endpoint (gated by ENABLE_TESTER_ENDPOINTS=true)."""
+    """Non-production/dev-only staff tester endpoint (gated by ENABLE_TESTER_ENDPOINTS=true).
+    Accepts either an encrypted token OR a registered student/parent full name."""
     if not ENABLE_TESTER_ENDPOINTS:
         raise HTTPException(status_code=403, detail="Tester endpoints are disabled in this environment")
     role = resolve_staff_role(x_director_password, x_counselor_password)
+    raw_input = (req.token or "").strip()
     with get_conn() as conn:
-        _, token_hash, row = _validate_token_and_device(conn, req.token, req.device_binding_id, False)
+        # If the user entered a name instead of a Fernet token, look up their latest active token.
+        if not raw_input.startswith("gAAAAA"):
+            match_row = conn.execute(
+                """
+                SELECT encrypted_token
+                FROM registered_tokens
+                WHERE is_revoked = FALSE
+                  AND LOWER(TRIM(full_name)) = LOWER(%s)
+                ORDER BY id DESC
+                LIMIT 1
+                """,
+                (raw_input,),
+            ).fetchone()
+            if not match_row or not match_row["encrypted_token"]:
+                raise HTTPException(status_code=404, detail=f"No active token found for name '{raw_input}'")
+            raw_input = match_row["encrypted_token"]
+
+        _, token_hash, row = _validate_token_and_device(conn, raw_input, req.device_binding_id, False)
         now_iso = datetime.now(timezone.utc).isoformat()
         case_code = f"DBHS-{uuid.uuid4().hex[:6].upper()}"
         source_type = "STUDENT_TOKEN" if row["role"] == "STUDENT" else "PARENT_TOKEN"
